@@ -1,8 +1,10 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
 use crate::item::{Action, Field, FormValues, Item, Kind, MenuItem, Surface, View};
 use crate::native::Native;
+use crate::picker::Picker;
 use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, WaitFlags, ROOT};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// One screen of the stack: a native list, or a surface the app draws. Screens see the app's
@@ -146,6 +148,11 @@ impl<A> Ctx<A> {
     pub fn set_wait(&mut self, wait: Wait, message: impl Into<String>) { self.ops.push(Op::SetWait(wait.0, message.into())); }
     pub fn progress(&mut self, wait: Wait, done: u32, total: u32) { self.ops.push(Op::Progress(wait.0, done, total)); }
     pub fn end_wait(&mut self, wait: Wait) { self.ops.push(Op::EndWait(wait.0)); }
+    /// Pick a file or folder ([`Picker`]): `picked` gets its path, or None for Exit from the
+    /// storages. The picker's screens go over this one and close when it is done.
+    pub fn pick(&mut self, picker: Picker, picked: impl FnOnce(&mut A, &mut Ctx<A>, Option<PathBuf>) + 'static) where A: 'static {
+        crate::picker::open(self, picker, Box::new(picked));
+    }
     /// Run `run` once, after `delay`.
     pub fn after(&mut self, delay: Duration, run: impl FnOnce(&mut A, &mut Ctx<A>) + 'static) { self.ops.push(Op::After(delay, Box::new(run))); }
     /// Go to the device's home screen (the app keeps running).
@@ -211,13 +218,15 @@ pub struct Ui<A> {
     timers: Vec<(Duration, Timer<A>)>,
     top_told: Option<ScreenKey>,
     quit: bool,
+    /// Message ids in details, as the firmware shows them.
+    texts: HashMap<String, String>,
 }
 
 impl<A> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 
 impl<A> Ui<A> {
     pub fn new() -> Self {
-        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false }
+        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new() }
     }
     /// Whether a callback asked to stop.
     pub fn quitting(&self) -> bool { self.quit }
@@ -508,15 +517,16 @@ impl<A> Ui<A> {
         match view {
             View::Surface(surface) => { present(native, &surface)?; }
             View::List { items, empty } => {
+                let details: Vec<String> = items.iter().map(|item| translate(&mut self.texts, native, &item.detail)).collect();
                 let entry = &mut self.stack[i];
-                let mut rows: Vec<Shown> = items.iter().map(|item| {
+                let mut rows: Vec<Shown> = items.iter().zip(&details).map(|(item, detail)| {
                     let shape = match &item.kind {
                         Kind::Plain | Kind::Open(_) => Shape::Plain,
                         Kind::Check { checked, .. } => Shape::Check(*checked),
                         Kind::Field { value, .. } => Shape::Field(value.clone()),
                         Kind::Choice { options, selected, .. } => Shape::Choice(options.clone(), *selected),
                     };
-                    let label = if shape == Shape::Plain { item.line() } else { item.text.clone() };
+                    let label = if shape == Shape::Plain && !detail.is_empty() { format!("{}, {detail}", item.text) } else { item.text.clone() };
                     Shown { id: entry.row_id(&item.key), key: item.key.clone(), label, shape }
                 }).collect();
                 if rows.is_empty() { rows.push(Shown { id: entry.row_id(EMPTY_KEY), key: EMPTY_KEY.into(), label: empty, shape: Shape::Plain }); }
@@ -528,6 +538,12 @@ impl<A> Ui<A> {
         }
         Ok(())
     }
+}
+
+/// `text` as the firmware shows it when it is a message id (`Mess_...`), else as it is.
+fn translate(cache: &mut HashMap<String, String>, native: &mut dyn Native, text: &str) -> String {
+    if !text.starts_with("Mess_") { return text.to_string(); }
+    cache.entry(text.to_string()).or_insert_with(|| native.translate(text)).clone()
 }
 
 fn present(native: &mut dyn Native, surface: &Surface) -> Result<()> {

@@ -24,6 +24,7 @@ An app is a stack of **screens** over its own state `A`:
     `FormValues`), `menu` with submenus (Exit goes up a level), `document`, `message`, and `wait`
     with progress;
   - timers with `after`, and `home` and `quit`.
+- **`pick`** opens the file picker (`Picker::file`, `folder` or `save`), described below.
 - **The menu key** offers the row in hand's actions, then the screen's.
 - **The bottom screen** is the root list: Exit on it goes to the device's home screen and the app
   keeps running.
@@ -39,7 +40,37 @@ let screen = ListScreen::new("no notes", |n: &Notes| {
 bread_ui::run(app, Notes { notes: Vec::new() }, screen)
 ```
 
-`examples/tasks.rs` is a task list using all of it.
+### The file picker
+
+The firmware has no file picker widget: its own apps build one from lists, and so does this.
+
+```rust
+ui.pick(Picker::save("notes").extensions(&["txt"]), |n: &mut Notes, _, path| {
+    if let Some(path) = path { /* write it */ }
+});
+```
+
+- **Storages:** internal memory (`/mnt/user/userdata`), then whichever of the SD card, USB and
+  cartridge are mounted (`/proc/mounts`). These are the firmware's mount points
+  (`Capabilities::getSupportedMountPath`).
+  - The storages list is the picker's bottom screen. By default it opens in internal memory, or
+    in `start`'s folder with each parent under it.
+  - Exit goes up a level; Exit on the storages cancels.
+- **What it lists:** folders first, then files filtered by extension. Names starting with `.` or
+  `~` are left out, as the firmware's `fileUtil::isIgnoredPath` does.
+  - A folder that goes away, such as a removed card, closes.
+- **The three pickers:**
+  - `file`: Enter on a file picks it.
+  - `folder`: lists only folders; the first row selects the folder it's in.
+  - `save`: the first row is the name, and the first extension is added to a name without one.
+    Enter on an existing file takes its name and asks before overwriting.
+  - `folder` and `save` also offer "new folder" on the menu key.
+- **Labels** are firmware message ids (`Mess_InternalMemory`, `Mess_Folder` and so on), so the
+  picker reads in the device's language. A row's `detail` may be a message id for the same
+  reason.
+
+`examples/tasks.rs` is a task list using all of it, including export and import through the
+picker.
 
 ## Building
 
@@ -58,7 +89,8 @@ firmware (see bread-sys's README).
 
 - **`cargo test`** drives the screen layer against a recording fake of the reader (`Native`). It
   covers the sync rules, event routing, the menu key, dialogs, form values, nested menus, closing
-  screens that no longer stand, surfaces, timers and landing.
+  screens that no longer stand, surfaces, timers and landing. The picker is tested over
+  temporary folders.
 - **Simulator:** [bread-uitest](https://github.com/LibreBraille/bread-uitest)'s `rust-tasks`
   scenario runs `examples/tasks.rs` against the real 2.6.0 and 3.1.0 firmware.
 

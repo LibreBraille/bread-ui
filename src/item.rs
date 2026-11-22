@@ -38,7 +38,8 @@ pub struct Item<A> {
     pub key: String,
     /// What the row says, ahead of [`Item::detail`] (for a widget, its label).
     pub text: String,
-    /// Said after the text, joined with a comma: its state, its count, what else it holds.
+    /// Said after the text, joined with a comma: its state, its count, what else it holds. A
+    /// firmware message id (`Mess_Folder`) is shown in the device's language.
     pub detail: String,
     pub kind: Kind<A>,
     /// Its own actions, first on the menu key's menu while it is in hand.
@@ -69,7 +70,7 @@ impl<A> Item<A> {
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
     }
-    /// What the reader is told of the row: its text, then its detail.
+    /// The row's text, then its detail (untranslated).
     pub fn line(&self) -> String {
         if self.detail.is_empty() { self.text.clone() } else { format!("{}, {}", self.text, self.detail) }
     }

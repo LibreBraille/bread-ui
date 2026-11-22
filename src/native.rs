@@ -39,6 +39,8 @@ pub trait Native {
     fn progress(&mut self, screen: ScreenId, done: u32, total: u32) -> Result<()>;
     fn speak(&mut self, text: &str) -> Result<bool>;
     fn home(&mut self) -> Result<()>;
+    /// A firmware message id in the device's language, or `id` itself when there is none.
+    fn translate(&mut self, id: &str) -> String;
 }
 
 impl Native for App {
@@ -80,4 +82,7 @@ impl Native for App {
     fn progress(&mut self, screen: ScreenId, done: u32, total: u32) -> Result<()> { App::progress(self, screen, done, total) }
     fn speak(&mut self, text: &str) -> Result<bool> { App::speak(self, text) }
     fn home(&mut self) -> Result<()> { App::home(self) }
+    fn translate(&mut self, id: &str) -> String {
+        std::ffi::CString::new(id).ok().and_then(|c| App::translate(self, &c, false).ok()).unwrap_or_else(|| id.to_string())
+    }
 }
