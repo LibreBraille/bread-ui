@@ -1,0 +1,159 @@
+//! What screens are made of: rows, actions, menus and form fields.
+use crate::Ctx;
+use bread_app::{SurfaceFlags, TextFlags};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// What a row, action or menu item does when chosen.
+pub type Run<A> = Rc<dyn Fn(&mut A, &mut Ctx<A>)>;
+/// What a widget row tells the app: the new state, text or index.
+pub type With<A, T> = Rc<dyn Fn(&mut A, &mut Ctx<A>, T)>;
+
+/// Something the menu key offers, for the row in hand or for the screen.
+pub struct Action<A> { pub name: String, pub run: Run<A> }
+impl<A> Action<A> {
+    pub fn new(name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        Action { name: name.into(), run: Rc::new(run) }
+    }
+}
+impl<A> Clone for Action<A> { fn clone(&self) -> Self { Action { name: self.name.clone(), run: self.run.clone() } } }
+
+/// What kind of native row an [`Item`] is.
+pub enum Kind<A> {
+    /// A row to read, which does nothing when chosen.
+    Plain,
+    /// An action row: Enter runs it.
+    Open(Run<A>),
+    /// A check box (the firmware's toggle): Enter flips it, then the app is told the new state.
+    Check { checked: bool, toggle: With<A, bool> },
+    /// An inline text field: Enter edits it in place, Enter again commits, then the app is told.
+    Field { value: String, flags: TextFlags, commit: With<A, String> },
+    /// A choice row: the firmware's own list of options; the app is told the chosen index.
+    Choice { options: Vec<String>, selected: usize, chosen: With<A, usize> },
+}
+
+/// One row of a list screen, read again whenever the screen is.
+pub struct Item<A> {
+    /// What names the row across rereads, so the row in hand stays on it.
+    pub key: String,
+    /// What the row says, ahead of [`Item::detail`] (for a widget, its label).
+    pub text: String,
+    /// Said after the text, joined with a comma: its state, its count, what else it holds.
+    pub detail: String,
+    pub kind: Kind<A>,
+    /// Its own actions, first on the menu key's menu while it is in hand.
+    pub actions: Vec<Action<A>>,
+}
+
+impl<A> Item<A> {
+    /// A row to read.
+    pub fn new(key: impl Into<String>, text: impl Into<String>) -> Self {
+        Item { key: key.into(), text: text.into(), detail: String::new(), kind: Kind::Plain, actions: Vec::new() }
+    }
+    pub fn detail(mut self, detail: impl Into<String>) -> Self { self.detail = detail.into(); self }
+    /// Enter runs `run`.
+    pub fn open(mut self, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self { self.kind = Kind::Open(Rc::new(run)); self }
+    /// A check box, `checked` or not; `toggle` gets the new state.
+    pub fn check(mut self, checked: bool, toggle: impl Fn(&mut A, &mut Ctx<A>, bool) + 'static) -> Self {
+        self.kind = Kind::Check { checked, toggle: Rc::new(toggle) }; self
+    }
+    /// An inline text field holding `value`; `commit` gets what was typed.
+    pub fn field(mut self, value: impl Into<String>, flags: TextFlags, commit: impl Fn(&mut A, &mut Ctx<A>, String) + 'static) -> Self {
+        self.kind = Kind::Field { value: value.into(), flags, commit: Rc::new(commit) }; self
+    }
+    /// A choice of `options`, `selected` in hand; `chosen` gets the new index.
+    pub fn choice(mut self, options: Vec<String>, selected: usize, chosen: impl Fn(&mut A, &mut Ctx<A>, usize) + 'static) -> Self {
+        self.kind = Kind::Choice { options, selected, chosen: Rc::new(chosen) }; self
+    }
+    /// An action for the menu key while this row is in hand.
+    pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new(name, run)); self
+    }
+    /// What the reader is told of the row: its text, then its detail.
+    pub fn line(&self) -> String {
+        if self.detail.is_empty() { self.text.clone() } else { format!("{}, {}", self.text, self.detail) }
+    }
+}
+
+/// A surface the app draws itself, as a [`crate::Screen`] shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Surface {
+    pub text: String,
+    /// Spoken when it changes; `None` speaks the text.
+    pub speech: Option<String>,
+    pub computer: bool,
+    pub pan: usize,
+    pub cursor: Option<usize>,
+    /// One byte per display cell, added after translation (see `bread_app::Frame`).
+    pub dots: Option<Vec<u8>>,
+    /// How the surface takes keys. Exit is always the screen's [`crate::Screen::back`].
+    pub flags: SurfaceFlags,
+}
+
+/// What a screen shows.
+pub enum View<A> {
+    /// A native list: `items`, or `empty` read as its one row when there are none.
+    List { items: Vec<Item<A>>, empty: String },
+    /// A surface the app draws; its keys go to [`crate::Screen::input`].
+    Surface(Surface),
+}
+
+/// An item of a menu ([`Ctx::menu`]): a submenu when it has children, else one that runs.
+pub struct MenuItem<A> { pub name: String, pub children: Vec<MenuItem<A>>, pub run: Option<Run<A>> }
+impl<A> MenuItem<A> {
+    pub fn new(name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        MenuItem { name: name.into(), children: Vec::new(), run: Some(Rc::new(run)) }
+    }
+    pub fn submenu(name: impl Into<String>, children: Vec<MenuItem<A>>) -> Self {
+        MenuItem { name: name.into(), children, run: None }
+    }
+}
+impl<A> Clone for MenuItem<A> {
+    fn clone(&self) -> Self { MenuItem { name: self.name.clone(), children: self.children.clone(), run: self.run.clone() } }
+}
+
+/// One control of a form ([`Ctx::form`]), read back by its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// A text field holding `value`.
+    Line { key: String, label: String, value: String, flags: TextFlags },
+    /// A choice of `options`, `selected` in hand.
+    Choice { key: String, label: String, options: Vec<String>, selected: usize },
+    /// A check box.
+    Check { key: String, label: String, checked: bool },
+    /// A line to read, which holds nothing.
+    Text { key: String, value: String },
+}
+impl Field {
+    pub fn line(key: &str, label: &str, value: &str) -> Field {
+        Field::Line { key: key.into(), label: label.into(), value: value.into(), flags: TextFlags::default() }
+    }
+    pub fn choice(key: &str, label: &str, options: &[&str], selected: usize) -> Field {
+        Field::Choice { key: key.into(), label: label.into(), options: options.iter().map(|o| o.to_string()).collect(), selected }
+    }
+    pub fn check(key: &str, label: &str, checked: bool) -> Field { Field::Check { key: key.into(), label: label.into(), checked } }
+    pub fn text(key: &str, value: &str) -> Field { Field::Text { key: key.into(), value: value.into() } }
+    pub(crate) fn key(&self) -> &str {
+        match self { Field::Line { key, .. } | Field::Choice { key, .. } | Field::Check { key, .. } | Field::Text { key, .. } => key }
+    }
+}
+
+/// What a form held when it was confirmed, by each field's key. A key the form had no such field
+/// of panics, so a misspelt key is found at once rather than read as empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormValues {
+    pub(crate) texts: HashMap<String, String>,
+    pub(crate) choices: HashMap<String, usize>,
+    pub(crate) checks: HashMap<String, bool>,
+}
+impl FormValues {
+    pub fn text(&self, key: &str) -> &str {
+        self.texts.get(key).unwrap_or_else(|| panic!("the form has no line called {key:?}"))
+    }
+    pub fn choice(&self, key: &str) -> usize {
+        *self.choices.get(key).unwrap_or_else(|| panic!("the form has no choice called {key:?}"))
+    }
+    pub fn checked(&self, key: &str) -> bool {
+        *self.checks.get(key).unwrap_or_else(|| panic!("the form has no check called {key:?}"))
+    }
+}

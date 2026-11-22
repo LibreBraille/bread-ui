@@ -1,0 +1,616 @@
+//! The screen stack: what each screen shows, kept in sync with the reader's widgets.
+use crate::item::{Action, Field, FormValues, Item, Kind, MenuItem, Surface, View};
+use crate::native::Native;
+use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, WaitFlags, ROOT};
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// One screen of the stack: a native list, or a surface the app draws. Screens see the app's
+/// state `A` and act on the stack through [`Ctx`].
+pub trait Screen<A> {
+    /// What the screen shows, read again after everything that happens while it is on top.
+    fn view(&mut self, app: &A) -> View<A>;
+    /// The screen's own actions, after the row in hand's on the menu key's menu.
+    fn actions(&self, _app: &A) -> Vec<Action<A>> { Vec::new() }
+    /// Exit, unless the screen deals with it (true); false closes it. On the bottom screen
+    /// closing goes to the device's home screen.
+    fn back(&mut self, _app: &mut A, _ui: &mut Ctx<A>) -> bool { false }
+    /// The screen came to the top: pushed, or what was over it closed.
+    fn on_top(&mut self, _app: &mut A, _ui: &mut Ctx<A>) {}
+    /// The screen left the stack.
+    fn closed(&mut self, _app: &mut A, _ui: &mut Ctx<A>) {}
+    /// Whether the screen still stands: one that does not is closed.
+    fn stands(&self, _app: &A) -> bool { true }
+    /// A surface's key (its Exit goes to [`Screen::back`]).
+    fn input(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _input: Input) {}
+}
+
+/// A list screen from a function of the app's state.
+type Items<A> = Box<dyn Fn(&A) -> Vec<Item<A>>>;
+pub struct ListScreen<A> {
+    items: Items<A>,
+    empty: String,
+    actions: Vec<Action<A>>,
+}
+impl<A> ListScreen<A> {
+    /// `items` is read again whenever the screen is; `empty` is read when it gives none.
+    pub fn new(empty: impl Into<String>, items: impl Fn(&A) -> Vec<Item<A>> + 'static) -> Self {
+        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new() }
+    }
+    pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new(name, run)); self
+    }
+}
+impl<A> Screen<A> for ListScreen<A> {
+    fn view(&mut self, app: &A) -> View<A> { View::List { items: (self.items)(app), empty: self.empty.clone() } }
+    fn actions(&self, _app: &A) -> Vec<Action<A>> { self.actions.clone() }
+}
+
+/// A screen on the stack, as [`Ctx::push`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScreenKey(u64);
+/// A wait screen from [`Ctx::wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Wait(ScreenId);
+
+/// A one-shot answer: a dialog's, or a cancellation's (`T` = `()`).
+pub type Once<A, T> = Box<dyn FnOnce(&mut A, &mut Ctx<A>, T)>;
+
+enum Op<A> {
+    Push(ScreenKey, Box<dyn Screen<A>>),
+    Close(Option<ScreenKey>),
+    Land(String),
+    Say(String),
+    Confirm(ScreenId, String, Once<A, bool>),
+    Choose(ScreenId, Vec<String>, usize, Once<A, Option<usize>>),
+    Line(ScreenId, String, String, bool, Once<A, Option<String>>),
+    Form(ScreenId, String, Vec<Field>, Once<A, Option<FormValues>>),
+    Menu(ScreenId, Vec<MenuItem<A>>, Option<Once<A, ()>>),
+    Document(ScreenId, String),
+    Message(ScreenId, String, Option<Duration>),
+    Wait(ScreenId, String, WaitFlags, Option<Once<A, ()>>),
+    SetWait(ScreenId, String),
+    Progress(ScreenId, u32, u32),
+    EndWait(ScreenId),
+    After(Duration, Timer<A>),
+    Home,
+    Quit,
+}
+
+/// How a callback acts on the screens. What it asks is done once the callback returns, in order.
+pub struct Ctx<A> {
+    ops: Vec<Op<A>>,
+    this: Option<ScreenKey>,
+    next_screen: u32,
+    next_key: u64,
+}
+impl<A> Ctx<A> {
+    fn screen_id(&mut self) -> ScreenId { self.next_screen += 1; ScreenId(self.next_screen) }
+    /// The screen whose callback this is, if any.
+    pub fn this(&self) -> Option<ScreenKey> { self.this }
+    /// Show `screen` over the top one.
+    pub fn push(&mut self, screen: impl Screen<A> + 'static) -> ScreenKey {
+        self.next_key += 1;
+        let key = ScreenKey(self.next_key);
+        self.ops.push(Op::Push(key, Box::new(screen)));
+        key
+    }
+    /// Close this callback's screen (the top one outside a screen), and every screen over it.
+    pub fn close(&mut self) { self.ops.push(Op::Close(self.this)); }
+    pub fn close_screen(&mut self, screen: ScreenKey) { self.ops.push(Op::Close(Some(screen))); }
+    /// Put the top list's row in hand on the row with `key`.
+    pub fn land(&mut self, key: impl Into<String>) { self.ops.push(Op::Land(key.into())); }
+    /// Speak now, interrupting other speech.
+    pub fn say(&mut self, text: impl Into<String>) { self.ops.push(Op::Say(text.into())); }
+    /// A yes/no question: `answered` gets true for yes, false for no or Exit.
+    pub fn confirm(&mut self, question: impl Into<String>, answered: impl FnOnce(&mut A, &mut Ctx<A>, bool) + 'static) {
+        let id = self.screen_id();
+        self.ops.push(Op::Confirm(id, question.into(), Box::new(answered)));
+    }
+    /// Choose one of `options` (`selected` in hand): `chosen` gets its index, or None for Exit.
+    pub fn choose(&mut self, options: Vec<String>, selected: usize, chosen: impl FnOnce(&mut A, &mut Ctx<A>, Option<usize>) + 'static) {
+        let id = self.screen_id();
+        self.ops.push(Op::Choose(id, options, selected, Box::new(chosen)));
+    }
+    /// A line of text, edited from `initial`: `answered` gets it, or None when cancelled. With
+    /// `multi_line`, the firmware's full-screen editor (Exit finishes it).
+    pub fn ask_line(&mut self, prompt: impl Into<String>, initial: impl Into<String>, multi_line: bool,
+                    answered: impl FnOnce(&mut A, &mut Ctx<A>, Option<String>) + 'static) {
+        let id = self.screen_id();
+        self.ops.push(Op::Line(id, prompt.into(), initial.into(), multi_line, Box::new(answered)));
+    }
+    /// A form of `fields`: `done` gets their values when it is confirmed, or None.
+    pub fn form(&mut self, title: impl Into<String>, fields: Vec<Field>, done: impl FnOnce(&mut A, &mut Ctx<A>, Option<FormValues>) + 'static) {
+        let id = self.screen_id();
+        self.ops.push(Op::Form(id, title.into(), fields, Box::new(done)));
+    }
+    /// A menu of `items` (submenus open their own level; Exit goes up one); `cancelled` runs
+    /// when Exit leaves its first level.
+    pub fn menu(&mut self, items: Vec<MenuItem<A>>, cancelled: Option<Once<A, ()>>) {
+        let id = self.screen_id();
+        self.ops.push(Op::Menu(id, items, cancelled));
+    }
+    /// Long text, read with the firmware's document reader; Exit closes it.
+    pub fn document(&mut self, text: impl Into<String>) { let id = self.screen_id(); self.ops.push(Op::Document(id, text.into())); }
+    /// One row of text, dismissed by a key or after `timeout`.
+    pub fn message(&mut self, text: impl Into<String>, timeout: Option<Duration>) {
+        let id = self.screen_id();
+        self.ops.push(Op::Message(id, text.into(), timeout));
+    }
+    /// The firmware's wait screen, until [`Ctx::end_wait`]; `cancelled` runs if Exit closes it.
+    pub fn wait(&mut self, message: impl Into<String>, flags: WaitFlags, cancelled: Option<Once<A, ()>>) -> Wait {
+        let id = self.screen_id();
+        self.ops.push(Op::Wait(id, message.into(), flags, cancelled));
+        Wait(id)
+    }
+    pub fn set_wait(&mut self, wait: Wait, message: impl Into<String>) { self.ops.push(Op::SetWait(wait.0, message.into())); }
+    pub fn progress(&mut self, wait: Wait, done: u32, total: u32) { self.ops.push(Op::Progress(wait.0, done, total)); }
+    pub fn end_wait(&mut self, wait: Wait) { self.ops.push(Op::EndWait(wait.0)); }
+    /// Run `run` once, after `delay`.
+    pub fn after(&mut self, delay: Duration, run: impl FnOnce(&mut A, &mut Ctx<A>) + 'static) { self.ops.push(Op::After(delay, Box::new(run))); }
+    /// Go to the device's home screen (the app keeps running).
+    pub fn home(&mut self) { self.ops.push(Op::Home); }
+    /// Stop the app.
+    pub fn quit(&mut self) { self.ops.push(Op::Quit); }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Shape { Plain, Check(bool), Field(String), Choice(Vec<String>, usize) }
+#[derive(Clone, Debug, PartialEq)]
+struct Shown { key: String, id: u32, label: String, shape: Shape }
+impl Shown {
+    fn widget(&self) -> bool { self.shape != Shape::Plain }
+    fn same_widget(&self, other: &Shown) -> bool {
+        match (&self.shape, &other.shape) {
+            (Shape::Plain, Shape::Plain) | (Shape::Check(_), Shape::Check(_)) | (Shape::Field(_), Shape::Field(_)) => true,
+            (Shape::Choice(a, _), Shape::Choice(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+const EMPTY_KEY: &str = "\0empty";
+
+struct Entry<A> {
+    key: ScreenKey,
+    screen: Box<dyn Screen<A>>,
+    native: ScreenId,
+    surface: bool,
+    shown: Option<Vec<Shown>>,
+    items: Vec<Item<A>>,
+    row_ids: HashMap<String, u32>,
+    next_row: u32,
+    in_hand: Option<String>,
+}
+impl<A> Entry<A> {
+    fn row_id(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.row_ids.get(key) { return id; }
+        self.next_row += 1;
+        self.row_ids.insert(key.to_string(), self.next_row);
+        self.next_row
+    }
+}
+
+enum Dialog<A> {
+    Confirm(Once<A, bool>),
+    Choose(Once<A, Option<usize>>),
+    Line(bool, Once<A, Option<String>>),
+    Form(Vec<(Field, u32)>, Once<A, Option<FormValues>>),
+    Menu { levels: Vec<(Vec<MenuItem<A>>, usize)>, cancelled: Option<Once<A, ()>> },
+    Actions(Vec<Action<A>>),
+    Wait(Option<Once<A, ()>>),
+    Passive,
+}
+
+/// The app's screens. [`crate::run`] drives it; tests drive it with a fake [`Native`].
+pub struct Ui<A> {
+    stack: Vec<Entry<A>>,
+    dialogs: HashMap<u32, Dialog<A>>,
+    next_screen: u32,
+    next_key: u64,
+    timers: Vec<(Duration, Timer<A>)>,
+    top_told: Option<ScreenKey>,
+    quit: bool,
+}
+
+impl<A> Default for Ui<A> { fn default() -> Self { Ui::new() } }
+
+impl<A> Ui<A> {
+    pub fn new() -> Self {
+        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false }
+    }
+    /// Whether a callback asked to stop.
+    pub fn quitting(&self) -> bool { self.quit }
+    /// Timers asked for since the last call, to schedule (see [`Ui::timer`]).
+    pub fn take_timers(&mut self) -> Vec<(Duration, Timer<A>)> { std::mem::take(&mut self.timers) }
+
+    fn ctx(&self, this: Option<ScreenKey>) -> Ctx<A> { Ctx { ops: Vec::new(), this, next_screen: self.next_screen, next_key: self.next_key } }
+
+    /// Show the bottom screen, on the root.
+    pub fn start(&mut self, native: &mut dyn Native, app: &mut A, base: impl Screen<A> + 'static) -> Result<()> {
+        let mut ctx = self.ctx(None);
+        ctx.push(base);
+        self.settle(native, app, ctx)
+    }
+
+    /// A widget screen's event.
+    pub fn event(&mut self, native: &mut dyn Native, app: &mut A, event: Event) -> Result<()> {
+        let mut ctx = self.ctx(None);
+        match event {
+            Event::Activated { screen, id } => self.activated(native, app, &mut ctx, screen, id)?,
+            Event::Focused { screen, id, .. } => {
+                if let Some(entry) = self.stack.iter_mut().find(|e| e.native == screen) {
+                    if let Some(row) = entry.shown.as_ref().and_then(|rows| rows.iter().find(|r| r.id == id)) {
+                        entry.in_hand = Some(row.key.clone()).filter(|k| k != EMPTY_KEY);
+                    }
+                }
+            }
+            Event::Back { screen } => {
+                if let Some(i) = self.stack.iter().position(|e| e.native == screen) { self.back(app, &mut ctx, i); }
+            }
+            Event::Menu { screen, .. } => self.menu_key(native, app, &mut ctx, screen)?,
+            Event::Answered { screen, id, value } => self.answered(native, app, &mut ctx, screen, id, value)?,
+            Event::Closed { screen, .. } => self.closed_dialog(native, app, &mut ctx, screen)?,
+        }
+        self.settle(native, app, ctx)
+    }
+
+    /// A surface's input, or a state change (draw again).
+    pub fn input(&mut self, native: &mut dyn Native, app: &mut A, input: Input) -> Result<()> {
+        let mut ctx = self.ctx(None);
+        if let Some(i) = self.stack.len().checked_sub(1) {
+            match input {
+                Input::State => {}
+                Input::Command(Command::Back) if self.stack[i].surface => self.back(app, &mut ctx, i),
+                other if self.stack[i].surface => {
+                    ctx.this = Some(self.stack[i].key);
+                    self.stack[i].screen.input(app, &mut ctx, other);
+                }
+                _ => {}
+            }
+        }
+        self.settle(native, app, ctx)
+    }
+
+    /// A timer from [`Ui::take_timers`] came due.
+    pub fn timer(&mut self, native: &mut dyn Native, app: &mut A, run: Timer<A>) -> Result<()> {
+        let mut ctx = self.ctx(None);
+        run(app, &mut ctx);
+        self.settle(native, app, ctx)
+    }
+
+    /// Show the app's current state: after something changed it outside an event (data arriving).
+    pub fn refresh(&mut self, native: &mut dyn Native, app: &mut A) -> Result<()> {
+        let ctx = self.ctx(None);
+        self.settle(native, app, ctx)
+    }
+
+    fn back(&mut self, app: &mut A, ctx: &mut Ctx<A>, i: usize) {
+        ctx.this = Some(self.stack[i].key);
+        if !self.stack[i].screen.back(app, ctx) { ctx.ops.push(Op::Close(Some(self.stack[i].key))); }
+    }
+
+    fn activated(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, id: u32) -> Result<()> {
+        let Some(entry) = self.stack.iter().find(|e| e.native == screen) else { return Ok(()) };
+        let Some(index) = entry.shown.as_ref().and_then(|rows| rows.iter().position(|r| r.id == id)) else { return Ok(()) };
+        let Some(item) = entry.items.get(index) else { return Ok(()) };
+        ctx.this = Some(entry.key);
+        match &item.kind {
+            Kind::Plain => {}
+            Kind::Open(run) => { let run = run.clone(); run(app, ctx); }
+            Kind::Check { toggle, .. } => { let (toggle, on) = (toggle.clone(), native.toggle(screen, id)?); toggle(app, ctx, on); }
+            Kind::Field { commit, .. } => { let (commit, value) = (commit.clone(), native.text(screen, id)?); commit(app, ctx, value); }
+            Kind::Choice { chosen, .. } => { let (chosen, index) = (chosen.clone(), native.choice(screen, id)?); chosen(app, ctx, index); }
+        }
+        Ok(())
+    }
+
+    /// The menu key: the row in hand's actions, then the screen's.
+    fn menu_key(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId) -> Result<()> {
+        let Some(entry) = self.stack.iter().find(|e| e.native == screen) else { return Ok(()) };
+        let mut actions: Vec<Action<A>> = entry.in_hand.as_ref()
+            .and_then(|key| entry.items.iter().find(|i| &i.key == key))
+            .map(|item| item.actions.clone()).unwrap_or_default();
+        actions.extend(entry.screen.actions(app));
+        if actions.is_empty() { return Ok(()); }
+        let id = ctx.screen_id();
+        let names: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
+        native.ask_choice(id, &names, 0)?;
+        self.dialogs.insert(id.0, Dialog::Actions(actions));
+        Ok(())
+    }
+
+    fn answered(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, _id: u32, value: i32) -> Result<()> {
+        let Some(dialog) = self.dialogs.remove(&screen.0) else { return Ok(()) };
+        match dialog {
+            Dialog::Confirm(done) => done(app, ctx, value == 1),
+            Dialog::Choose(done) => done(app, ctx, usize::try_from(value).ok()),
+            Dialog::Line(_, done) => {
+                let text = if value == 1 { Some(native.value_text(screen)?) } else { None };
+                done(app, ctx, text);
+            }
+            Dialog::Form(fields, done) => {
+                let values = if value == 1 { Some(read_form(native, screen, &fields)?) } else { None };
+                done(app, ctx, values);
+            }
+            Dialog::Actions(actions) => {
+                if let Some(action) = usize::try_from(value).ok().and_then(|i| actions.get(i)) { (action.run.clone())(app, ctx); }
+            }
+            Dialog::Menu { mut levels, cancelled } => {
+                let index = usize::try_from(value).unwrap_or(0);
+                let Some((items, at)) = levels.last_mut() else { return Ok(()) };
+                *at = index;
+                let Some(item) = items.get(index).cloned() else { return Ok(()) };
+                if item.children.is_empty() {
+                    if let Some(run) = item.run { run(app, ctx); }
+                } else {
+                    levels.push((item.children, 0));
+                    self.show_menu(native, ctx, levels, cancelled)?;
+                }
+            }
+            other => { self.dialogs.insert(screen.0, other); }
+        }
+        Ok(())
+    }
+
+    fn closed_dialog(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId) -> Result<()> {
+        let Some(dialog) = self.dialogs.remove(&screen.0) else { return Ok(()) };
+        match dialog {
+            Dialog::Confirm(done) => done(app, ctx, false),
+            Dialog::Choose(done) => done(app, ctx, None),
+            Dialog::Line(multi_line, done) => {
+                // The editor has no cancel: Exit finishes it. A value dialog closed without an answer is cancelled.
+                let text = if multi_line { Some(native.editor_text(screen)?) } else { None };
+                done(app, ctx, text);
+            }
+            Dialog::Form(_, done) => done(app, ctx, None),
+            Dialog::Menu { mut levels, cancelled } => {
+                levels.pop();
+                if levels.is_empty() { if let Some(cancelled) = cancelled { cancelled(app, ctx, ()); } }
+                else { self.show_menu(native, ctx, levels, cancelled)?; }
+            }
+            Dialog::Wait(Some(cancelled)) => cancelled(app, ctx, ()),
+            Dialog::Actions(_) | Dialog::Wait(None) | Dialog::Passive => {}
+        }
+        Ok(())
+    }
+
+    fn show_menu(&mut self, native: &mut dyn Native, ctx: &mut Ctx<A>, levels: Vec<(Vec<MenuItem<A>>, usize)>, cancelled: Option<Once<A, ()>>) -> Result<()> {
+        let id = ctx.screen_id();
+        let (items, at) = levels.last().expect("a menu level");
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        native.ask_choice(id, &names, *at)?;
+        self.dialogs.insert(id.0, Dialog::Menu { levels, cancelled });
+        Ok(())
+    }
+
+    /// Apply what callbacks asked, until nothing more is asked; then close screens that no longer
+    /// stand, tell a new top screen, and bring the top screen's widgets in line with its view.
+    fn settle(&mut self, native: &mut dyn Native, app: &mut A, ctx: Ctx<A>) -> Result<()> {
+        let mut pending = vec![ctx];
+        loop {
+            while let Some(ctx) = pending.pop() {
+                self.next_screen = self.next_screen.max(ctx.next_screen);
+                self.next_key = self.next_key.max(ctx.next_key);
+                for op in ctx.ops { if let Some(more) = self.apply(native, app, op)? { pending.push(more); } }
+            }
+            if let Some(i) = (0..self.stack.len()).rev().find(|&i| !self.stack[i].screen.stands(app)) {
+                pending.push(self.close_from(native, app, i)?);
+                continue;
+            }
+            let top = self.stack.last().map(|e| e.key);
+            if top != self.top_told {
+                self.top_told = top;
+                if let Some(entry) = self.stack.last_mut() {
+                    let mut ctx = Ctx { ops: Vec::new(), this: Some(entry.key), next_screen: self.next_screen, next_key: self.next_key };
+                    entry.screen.on_top(app, &mut ctx);
+                    pending.push(ctx);
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(i) = self.stack.len().checked_sub(1) { self.show(native, app, i)?; }
+        Ok(())
+    }
+
+    fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
+        match op {
+            Op::Push(key, mut screen) => {
+                let base = self.stack.is_empty();
+                let surface = matches!(screen.view(app), View::Surface(_));
+                let id = if base && !surface { ROOT } else { self.next_screen += 1; ScreenId(self.next_screen) };
+                match (base, surface) {
+                    (true, false) => native.can_back(ROOT, true)?,
+                    (_, true) => {
+                        let flags = match screen.view(app) { View::Surface(s) => bread_app::SurfaceFlags { can_back: true, ..s.flags }, _ => unreachable!() };
+                        native.push_surface(id, flags)?;
+                    }
+                    (false, false) => native.push(id)?,
+                }
+                self.stack.push(Entry { key, screen, native: id, surface, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None });
+            }
+            Op::Close(key) => {
+                let index = match key { Some(k) => self.stack.iter().position(|e| e.key == k), None => self.stack.len().checked_sub(1) };
+                if let Some(i) = index { return Ok(Some(self.close_from(native, app, i)?)); }
+            }
+            Op::Land(key) => {
+                if let Some(entry) = self.stack.last_mut() {
+                    if let Some(index) = entry.shown.as_ref().and_then(|rows| rows.iter().position(|r| r.key == key)) { native.cursor(entry.native, index)?; }
+                    entry.in_hand = Some(key);
+                }
+            }
+            Op::Say(text) => { native.speak(&text)?; }
+            Op::Confirm(id, question, done) => { native.ask(id, &question)?; self.dialogs.insert(id.0, Dialog::Confirm(done)); }
+            Op::Choose(id, options, selected, done) => {
+                let names: Vec<&str> = options.iter().map(String::as_str).collect();
+                native.ask_choice(id, &names, selected)?;
+                self.dialogs.insert(id.0, Dialog::Choose(done));
+            }
+            Op::Line(id, prompt, initial, multi_line, done) => {
+                if multi_line { native.editor(id, &prompt, &initial)?; } else { native.value(id, &prompt, &initial)?; }
+                self.dialogs.insert(id.0, Dialog::Line(multi_line, done));
+            }
+            Op::Form(id, title, fields, done) => {
+                native.form(id, &title)?;
+                let mut ids = Vec::new();
+                for (n, field) in fields.into_iter().enumerate() {
+                    let row = n as u32 + 1;
+                    match &field {
+                        Field::Line { label, value, flags, .. } => native.add_text(id, row, label, value, *flags)?,
+                        Field::Choice { label, options, selected, .. } => {
+                            let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                            native.add_choice(id, row, label, &options, *selected)?;
+                        }
+                        Field::Check { label, checked, .. } => native.add_toggle(id, row, label, *checked)?,
+                        Field::Text { value, .. } => native.add_status(id, row, value)?,
+                    }
+                    ids.push((field, row));
+                }
+                self.dialogs.insert(id.0, Dialog::Form(ids, done));
+            }
+            Op::Menu(id, items, cancelled) => {
+                let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+                native.ask_choice(id, &names, 0)?;
+                self.dialogs.insert(id.0, Dialog::Menu { levels: vec![(items, 0)], cancelled });
+            }
+            Op::Document(id, text) => { native.document(id, &text)?; self.dialogs.insert(id.0, Dialog::Passive); }
+            Op::Message(id, text, timeout) => { native.message(id, &text, timeout)?; self.dialogs.insert(id.0, Dialog::Passive); }
+            Op::Wait(id, message, flags, cancelled) => { native.wait(id, &message, flags)?; self.dialogs.insert(id.0, Dialog::Wait(cancelled)); }
+            Op::SetWait(id, message) => { if self.dialogs.contains_key(&id.0) { native.set_wait(id, &message)?; } }
+            Op::Progress(id, done, total) => { if self.dialogs.contains_key(&id.0) { native.progress(id, done, total)?; } }
+            Op::EndWait(id) => { if self.dialogs.remove(&id.0).is_some() { native.pop(id)?; } }
+            Op::After(delay, run) => self.timers.push((delay, run)),
+            Op::Home => native.home()?,
+            Op::Quit => self.quit = true,
+        }
+        Ok(None)
+    }
+
+    /// Close the screen at `i` and every screen over it, top first. The bottom screen stays: closing
+    /// it goes to the device's home screen.
+    fn close_from(&mut self, native: &mut dyn Native, app: &mut A, i: usize) -> Result<Ctx<A>> {
+        let mut ctx = self.ctx(None);
+        if i == 0 { native.home()?; return Ok(ctx); }
+        native.pop(self.stack[i].native)?;
+        while self.stack.len() > i {
+            let mut entry = self.stack.pop().expect("a screen");
+            ctx.this = Some(entry.key);
+            entry.screen.closed(app, &mut ctx);
+        }
+        ctx.this = None;
+        Ok(ctx)
+    }
+
+    /// Bring the screen at `i` in line with its view.
+    fn show(&mut self, native: &mut dyn Native, app: &mut A, i: usize) -> Result<()> {
+        let view = self.stack[i].screen.view(app);
+        match view {
+            View::Surface(surface) => { present(native, &surface)?; }
+            View::List { items, empty } => {
+                let entry = &mut self.stack[i];
+                let mut rows: Vec<Shown> = items.iter().map(|item| {
+                    let shape = match &item.kind {
+                        Kind::Plain | Kind::Open(_) => Shape::Plain,
+                        Kind::Check { checked, .. } => Shape::Check(*checked),
+                        Kind::Field { value, .. } => Shape::Field(value.clone()),
+                        Kind::Choice { options, selected, .. } => Shape::Choice(options.clone(), *selected),
+                    };
+                    let label = if shape == Shape::Plain { item.line() } else { item.text.clone() };
+                    Shown { id: entry.row_id(&item.key), key: item.key.clone(), label, shape }
+                }).collect();
+                if rows.is_empty() { rows.push(Shown { id: entry.row_id(EMPTY_KEY), key: EMPTY_KEY.into(), label: empty, shape: Shape::Plain }); }
+                let flags: Vec<_> = items.iter().map(|i| match &i.kind { Kind::Field { flags, .. } => *flags, _ => Default::default() }).collect();
+                sync_list(native, entry.native, entry.shown.as_deref(), &rows, &flags, entry.in_hand.as_deref())?;
+                entry.shown = Some(rows);
+                entry.items = items;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn present(native: &mut dyn Native, surface: &Surface) -> Result<()> {
+    let frame = Frame { text: &surface.text, speech: surface.speech.as_deref(), computer: surface.computer, pan: surface.pan,
+        context: 0, cursor: surface.cursor, dots: surface.dots.as_deref() };
+    native.present(&frame).map(drop)
+}
+
+fn read_form(native: &dyn Native, screen: ScreenId, fields: &[(Field, u32)]) -> Result<FormValues> {
+    let mut values = FormValues::default();
+    for (field, id) in fields {
+        let key = field.key().to_string();
+        match field {
+            Field::Line { .. } => { values.texts.insert(key, native.text(screen, *id)?); }
+            Field::Choice { .. } => { values.choices.insert(key, native.choice(screen, *id)?); }
+            Field::Check { .. } => { values.checks.insert(key, native.toggle(screen, *id)?); }
+            Field::Text { .. } => {}
+        }
+    }
+    Ok(values)
+}
+
+/// Bring a list's widgets from `old` to `new` with as few native calls as keep the reader's place:
+/// relabel and set what changed in place; insert and remove action rows by key; rebuild only when
+/// the order or the widgets change (with the row in hand put back by its key). A field's value is
+/// set only when the app changed it, so typing in progress is never overwritten.
+fn sync_list(native: &mut dyn Native, screen: ScreenId, old: Option<&[Shown]>, new: &[Shown],
+             flags: &[bread_app::TextFlags], in_hand: Option<&str>) -> Result<()> {
+    let Some(old) = old else { return rebuild(native, screen, new, flags, in_hand) };
+    // The firmware relabels only action rows: a widget whose label changes is rebuilt.
+    let same_shape = old.len() == new.len()
+        && old.iter().zip(new).all(|(o, n)| o.key == n.key && o.same_widget(n) && (!o.widget() || o.label == n.label));
+    if same_shape {
+        for (index, (o, n)) in old.iter().zip(new).enumerate() {
+            if o.label != n.label { native.label(screen, index, &n.label)?; }
+            match (&o.shape, &n.shape) {
+                (Shape::Check(a), Shape::Check(b)) if a != b => native.set_toggle(screen, n.id, *b)?,
+                (Shape::Field(a), Shape::Field(b)) if a != b => native.set_text(screen, n.id, b)?,
+                (Shape::Choice(_, a), Shape::Choice(_, b)) if a != b => native.set_choice(screen, n.id, *b)?,
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    let plain = old.iter().chain(new).all(|r| !r.widget());
+    let kept_old: Vec<&str> = old.iter().map(|r| r.key.as_str()).filter(|k| new.iter().any(|n| n.key == *k)).collect();
+    let kept_new: Vec<&str> = new.iter().map(|r| r.key.as_str()).filter(|k| old.iter().any(|o| o.key == *k)).collect();
+    if !plain || kept_old != kept_new { return rebuild(native, screen, new, flags, in_hand); }
+    // Same order for the rows that stay: remove the gone (from the end), insert the new (in order).
+    for index in (0..old.len()).rev() {
+        if !new.iter().any(|n| n.key == old[index].key) { native.remove_row(screen, index)?; }
+    }
+    for (index, n) in new.iter().enumerate() {
+        match old.iter().find(|o| o.key == n.key) {
+            None => native.insert_row(screen, index, n.id, &n.label)?,
+            Some(o) if o.label != n.label => native.label(screen, index, &n.label)?,
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn rebuild(native: &mut dyn Native, screen: ScreenId, rows: &[Shown], flags: &[bread_app::TextFlags], in_hand: Option<&str>) -> Result<()> {
+    if rows.iter().all(|r| !r.widget()) {
+        let labels: Vec<Row> = rows.iter().map(|r| Row::new(r.id, r.label.as_str())).collect();
+        native.rows(screen, &labels)?;
+    } else {
+        native.rows(screen, &[])?;
+        for (index, row) in rows.iter().enumerate() {
+            match &row.shape {
+                Shape::Plain => native.insert_row(screen, index, row.id, &row.label)?,
+                Shape::Check(on) => native.add_toggle(screen, row.id, &row.label, *on)?,
+                Shape::Field(value) => native.add_text(screen, row.id, &row.label, value, flags.get(index).copied().unwrap_or_default())?,
+                Shape::Choice(options, selected) => {
+                    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                    native.add_choice(screen, row.id, &row.label, &options, *selected)?;
+                }
+            }
+        }
+    }
+    if let Some(index) = in_hand.and_then(|key| rows.iter().position(|r| r.key == key)) { native.cursor(screen, index)?; }
+    Ok(())
+}
+
+/// A timer's callback, as [`Ui::take_timers`] hands it out.
+pub type Timer<A> = Box<dyn FnOnce(&mut A, &mut Ctx<A>)>;
