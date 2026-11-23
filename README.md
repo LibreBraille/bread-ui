@@ -24,7 +24,8 @@ An app is a stack of **screens** over its own state `A`:
   - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand);
   - `say` (interrupting), `say_after` (after what the screens say once brought up to date, such as
     the row now in hand), and `sound` (a firmware tone, such as the error tone);
-  - `toast` (the firmware's notification, with a sound, also from the background), `focus`
+  - `toast` (the firmware's notification, with a sound, also from the background), the
+    notification centre's dialogs (`system_question` and the like, below), `focus`
     (another app's activity), and `foreground` (whether the app is in it);
   - the firmware's dialogs: `confirm`, `choose`, `ask_line` (or its editor), `form` (read back as
     `FormValues`), `menu` with submenus (Exit goes up a level), `document`, `message`, and `wait`
@@ -65,6 +66,27 @@ Some things the Orbit and BrailleSense SDKs do have no place here:
 
 The NLS eReader's firmware plays no tones (`sound`, or a toast's) and, without Cellshock's
 nls-speech, says nothing.
+
+### System dialogs
+
+The firmware's notification centre shows these over whatever is current, this app's screens or
+another app's, so an app can ask while it is in the background:
+
+```rust
+ui.system_question(Notice::new("Clear the done tasks?").answers("clear", "later"), |app, ui, yes| ..);
+```
+
+- `system_message`: a message that, unlike a toast, takes the user's keys until they dismiss it
+  (a routing key); no answer.
+- `system_question`: the firmware's two answers or the notice's own (`answers`); true for the
+  first, false for the second, `None` if the centre refused it. `details(title, text)` adds a row
+  named `title` that opens `text` to read.
+- `Notice` also takes a sound, `urgent` (as the firmware's power warnings), `log` and `flush` (drops
+  the app's dialogs and toasts still waiting). Each call returns a key; `close_system` closes the
+  dialog if it is showing (a question then answers false).
+
+The centre shows them one at a time, in the order asked, and its answers name the app but not the
+dialog, so they are matched in that order.
 
 ### Hot keys
 

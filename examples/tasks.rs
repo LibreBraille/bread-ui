@@ -1,7 +1,8 @@
 //! A task list in the reader's own widgets: check boxes, actions on the menu key (rename, delete),
 //! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
 //! thread of its own behind a wait screen, about in the document reader, export and import through
-//! the file picker, a reminder toast). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
+//! the file picker, a reminder toast, a reminder question from the notification centre a little
+//! later, over whatever app is current). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
 //! deletes the task in hand; letters typed quickly find a row. "deleted" is said after the row that
 //! takes the deleted one's place; clearing with none done plays the error tone. The tasks load on
 //! a thread (the list reads "loading" until they arrive). A summary row opens the counts on Enter
@@ -10,7 +11,7 @@
 //! activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe` check
 //! without opening a UI.
 use bread_app::{App, Options, WaitFlags};
-use bread_ui::{run, Ctx, Feedback, Field, Item, Key, ListScreen, MenuItem, Picker};
+use bread_ui::{run, Ctx, Feedback, Field, Item, Key, ListScreen, MenuItem, Notice, Picker};
 use std::time::Duration;
 
 struct Task { id: u32, name: String, done: bool }
@@ -141,7 +142,20 @@ fn main() -> bread_app::Result<()> {
         let left = t.tasks.iter().filter(|x| !x.done).count();
         ui.toast(format!("{left} tasks left"), Feedback::Default);
         log(format!("reminded {left}"));
-    });
+    })
+    // A question from the notification centre a little later, over whatever app is current then;
+    // closed if nobody answers it in 20 seconds.
+    .action("remind later", |_, ui| ui.after(Duration::from_secs(3), |t: &mut Tasks, ui| {
+        let left = t.tasks.iter().filter(|x| !x.done).count();
+        // It replaces the app's toasts still waiting there (flush).
+        let key = ui.system_question(Notice::new(format!("{left} tasks left. Clear the done ones?")).answers("clear", "later").flush(),
+            |t: &mut Tasks, _, clear| {
+                if clear == Some(true) { t.tasks.retain(|x| !x.done); }
+                log(format!("reminder answered {clear:?}"));
+            });
+        log("reminder asked");
+        ui.after(Duration::from_secs(20), move |_, ui| { ui.close_system(key); log("reminder closed"); });
+    }));
 
     log("ready");
     run(app, state, screen)

@@ -1,5 +1,6 @@
 //! What the screen layer asks of the reader: `bread_app::App`, or a recording fake in tests.
-use bread_app::{text, App, Frame, Presented, Result, Row, ScreenId, SurfaceFlags, TextFlags, WaitFlags};
+use crate::item::Notice;
+use bread_app::{text, App, Frame, Presented, Result, Row, ScreenId, SurfaceFlags, System, SystemKind, TextFlags, WaitFlags};
 use std::time::Duration;
 
 /// The native calls the screens are built from (a subset of [`App`]'s).
@@ -45,6 +46,10 @@ pub trait Native {
     fn speak_after(&mut self, text: &str) -> Result<bool>;
     /// A firmware sound (FeedbackType) now.
     fn feedback(&mut self, feedback: i32) -> Result<bool>;
+    /// A system dialog from the notification centre: its id, which its answer carries.
+    fn system(&mut self, kind: SystemKind, notice: &Notice) -> Result<u32>;
+    /// Close a system dialog that is showing (it answers 0).
+    fn system_close(&mut self, id: u32) -> Result<()>;
     /// A braille cell as the computer braille table of the device's language reads it, whatever
     /// grade the user reads ("" if it cannot).
     fn backtranslate(&mut self, dots: u8) -> String;
@@ -109,6 +114,16 @@ impl Native for App {
     fn feedback(&mut self, feedback: i32) -> Result<bool> { App::feedback(self, feedback) }
     fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()> { App::keys(self, screen, codes, unhandled) }
     fn backtranslate(&mut self, dots: u8) -> String { App::backtranslate(self, dots).unwrap_or_default() }
+    fn system(&mut self, kind: SystemKind, n: &Notice) -> Result<u32> {
+        let mut dialog = System::new(kind, n.text.as_str());
+        dialog.answers = n.answers.as_ref().map(|(a, b)| (a.into(), b.into()));
+        dialog.details = n.details.as_ref().map(|(a, b)| (a.into(), b.into()));
+        dialog.feedback = n.sound.code();
+        dialog.priority = if n.urgent { 2 } else { 1 };
+        (dialog.flush, dialog.log, dialog.forced) = (n.flush, n.log, n.forced);
+        App::system(self, &dialog)
+    }
+    fn system_close(&mut self, id: u32) -> Result<()> { App::system_close(self, id) }
     fn toast(&mut self, text: &str, feedback: i32) -> Result<()> { App::toast(self, text, feedback, false, false) }
     fn focus(&mut self, activity: i32) -> Result<bool> { App::focus(self, activity) }
     fn foreground(&self) -> bool { App::state(self).map(|s| s.focused).unwrap_or(false) }

@@ -1,9 +1,9 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
-use crate::item::{Action, Feedback, Field, Fold, FormValues, Item, Kind, MenuItem, Surface, View};
+use crate::item::{Action, Feedback, Field, Fold, FormValues, Item, Kind, MenuItem, Notice, Surface, View};
 use crate::key::Key;
 use crate::native::Native;
 use crate::picker::Picker;
-use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, WaitFlags, ROOT};
+use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, SystemKind, WaitFlags, ROOT};
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -128,6 +128,11 @@ pub struct Wait(ScreenId);
 /// A one-shot answer: a dialog's, or a cancellation's (`T` = `()`).
 pub type Once<A, T> = Box<dyn FnOnce(&mut A, &mut Ctx<A>, T)>;
 
+/// A system dialog asked for ([`Ctx::system_question`] and the like).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SystemKey(u64);
+
+
 type Message<A> = Box<dyn FnOnce(&mut A, &mut Ctx<A>) + Send>;
 type Finished<A> = Box<dyn FnOnce(&mut A, &mut Ctx<A>, Box<dyn Any + Send>)>;
 enum Mail<A> { Run(Message<A>), Done(u64, Box<dyn Any + Send>) }
@@ -155,6 +160,8 @@ enum Op<A> {
     Insert(ScreenKey, Box<dyn Screen<A>>, ScreenKey),
     Replace(ScreenKey, ScreenKey, Box<dyn Screen<A>>),
     Toast(String, Feedback),
+    System(u64, SystemKind, Notice, Option<Once<A, Option<bool>>>),
+    CloseSystem(u64),
     Focus(i32),
     Spawn(u64, Finished<A>),
     Close(Option<ScreenKey>),
@@ -229,6 +236,26 @@ impl<A> Ctx<A> {
     /// A toast from the firmware's notification centre, over whatever is current, also while
     /// the app is in the background, with a sound.
     pub fn toast(&mut self, text: impl Into<String>, feedback: Feedback) { self.ops.push(Op::Toast(text.into(), feedback)); }
+    /// A message from the notification centre ([`Notice`]), over whatever is current, also while
+    /// the app is in the background. Unlike a toast it takes the user's keys until they dismiss
+    /// it. Its key closes it ([`Ctx::close_system`]).
+    pub fn system_message(&mut self, notice: impl Into<Notice>) -> SystemKey {
+        self.system(SystemKind::Message, notice.into(), None)
+    }
+    /// A question from the notification centre, with the firmware's answers or the notice's own
+    /// ([`Notice::answers`]): `done` gets true for the first, false for the second (or when it was
+    /// closed), `None` if the centre refused it.
+    pub fn system_question(&mut self, notice: impl Into<Notice>, done: impl FnOnce(&mut A, &mut Ctx<A>, Option<bool>) + 'static) -> SystemKey {
+        self.system(SystemKind::Question, notice.into(), Some(Box::new(done)))
+    }
+    /// Close a system dialog that is showing: a question then answers false. One still waiting
+    /// behind another shows in its turn.
+    pub fn close_system(&mut self, key: SystemKey) { self.ops.push(Op::CloseSystem(key.0)); }
+    fn system(&mut self, kind: SystemKind, notice: Notice, done: Option<Once<A, Option<bool>>>) -> SystemKey {
+        self.next_key += 1;
+        self.ops.push(Op::System(self.next_key, kind, notice, done));
+        SystemKey(self.next_key)
+    }
     /// Move focus to another menu activity, such as another app.
     pub fn focus(&mut self, activity: i32) { self.ops.push(Op::Focus(activity)); }
     /// Whether the app is in the foreground (see [`Screen::foreground`]).
@@ -385,6 +412,9 @@ pub struct Ui<A> {
     foreground: bool,
     /// Speech for after the screens are brought up to date ([`Ctx::say_after`]).
     after_sync: Vec<String>,
+    /// System dialogs: the reader's id for each asked, and what waits on its answer.
+    system_ids: HashMap<u64, u32>,
+    system_done: HashMap<u32, Once<A, Option<bool>>>,
     /// Message ids in details, as the firmware shows them.
     texts: HashMap<String, String>,
 }
@@ -394,7 +424,8 @@ impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
         Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
-             sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new() }
+             sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new(),
+             system_ids: HashMap::new(), system_done: HashMap::new() }
     }
     /// Whether a callback asked to stop.
     pub fn quitting(&self) -> bool { self.quit }
@@ -459,6 +490,10 @@ impl<A: 'static> Ui<A> {
                 if let Some(i) = self.stack.iter().position(|e| e.native == screen) { self.back(app, &mut ctx, i); }
             }
             Event::Menu { screen, .. } => self.menu_key(native, app, &mut ctx, screen)?,
+            Event::System { id, answer } => {
+                self.system_ids.retain(|_, &mut known| known != id);
+                if let Some(done) = self.system_done.remove(&id) { done(app, &mut ctx, (answer >= 0).then_some(answer == 1)); }
+            }
             Event::Key { screen, id, code } => self.key(native, app, &mut ctx, screen, id, Key::from_code(code))?,
             Event::Answered { screen, id, value } => self.answered(native, app, &mut ctx, screen, id, value)?,
             Event::Closed { screen, .. } => self.closed_dialog(native, app, &mut ctx, screen)?,
@@ -726,6 +761,11 @@ impl<A: 'static> Ui<A> {
                 return Ok(Some(ctx));
             }
             Op::Toast(text, feedback) => native.toast(&text, feedback.code())?,
+            Op::System(key, kind, notice, done) => {
+                let id = native.system(kind, &notice)?;
+                if let Some(done) = done { self.system_ids.insert(key, id); self.system_done.insert(id, done); }
+            }
+            Op::CloseSystem(key) => if let Some(&id) = self.system_ids.get(&key) { native.system_close(id)?; },
             Op::Focus(activity) => { native.focus(activity)?; }
             Op::Spawn(id, done) => { self.tasks.insert(id, done); }
             Op::Close(key) => {

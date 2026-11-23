@@ -1,6 +1,6 @@
 //! The screen layer against a fake reader that records what it is asked.
 use crate::*;
-use bread_app::{Event, Frame, Input, Presented, Result, Row, ScreenId, SurfaceFlags, TextFlags, WaitFlags, ROOT};
+use bread_app::{Event, Frame, Input, Presented, Result, Row, ScreenId, SurfaceFlags, SystemKind, TextFlags, WaitFlags, ROOT};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ struct Fake {
     choices: HashMap<u32, usize>,
     value_text: String,
     foreground: bool,
+    system_next: u32,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -65,6 +66,12 @@ impl Native for Fake {
     fn speak(&mut self, t: &str) -> Result<bool> { self.log(format!("say {t}")).map(|_| true) }
     fn speak_after(&mut self, t: &str) -> Result<bool> { self.log(format!("sayafter {t}")).map(|_| true) }
     fn feedback(&mut self, f: i32) -> Result<bool> { self.log(format!("sound {f}")).map(|_| true) }
+    fn system(&mut self, kind: SystemKind, n: &Notice) -> Result<u32> {
+        self.system_next += 1;
+        self.log(format!("system {kind:?} {} {:?} {:?} {} {}", n.text, n.answers, n.details, n.sound.code(), n.urgent))?;
+        Ok(self.system_next)
+    }
+    fn system_close(&mut self, id: u32) -> Result<()> { self.log(format!("systemclose {id}")) }
     fn backtranslate(&mut self, dots: u8) -> String {
         ('a'..='z').find(|&c| Key::typed(c).dots() == Some(dots)).map(String::from).unwrap_or_default()
     }
@@ -685,6 +692,31 @@ fn a_folding_row_can_open_on_enter_and_folds_on_the_screen_s_keys() {
     key(&mut ui, &mut f, &mut s, show);
     key(&mut ui, &mut f, &mut s, show);
     assert_eq!(s.log, ["fold true", "fold false"]);
+}
+
+#[test]
+fn system_dialogs_answer_their_callbacks_and_close_by_key() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, Named("base"));
+    f.take();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
+        ui.system_message("Saved");
+        ui.system_question(Notice::new("Delete?").answers("delete", "keep").details("Book", "A long title").urgent(),
+            |s: &mut State, _, yes| s.log.push(format!("delete {yes:?}")));
+        let key = ui.system_question("Again?", |s: &mut State, _, yes| s.log.push(format!("again {yes:?}")));
+        ui.system_question(Notice::new("Go?").sound(Feedback::Default), |s: &mut State, _, yes| s.log.push(format!("go {yes:?}")));
+        ui.close_system(key);
+    })).unwrap();
+    assert_eq!(f.take(), [
+        "system Message Saved None None 0 false",
+        r#"system Question Delete? Some(("delete", "keep")) Some(("Book", "A long title")) 0 true"#,
+        "system Question Again? None None 0 false",
+        "system Question Go? None None 22 false",
+        "systemclose 3",
+    ]);
+    for (id, answer) in [(2, 1), (3, 0), (4, -1)] { ui.event(&mut f, &mut s, Event::System { id, answer }).unwrap(); }
+    ui.event(&mut f, &mut s, Event::System { id: 1, answer: 0 }).unwrap();    // a message's: none waits
+    assert_eq!(s.log, ["delete Some(true)", "again Some(false)", "go None"]);
 }
 
 #[test]
