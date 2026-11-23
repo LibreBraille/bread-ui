@@ -414,6 +414,10 @@ enum Dialog<A> {
 pub struct Ui<A> {
     stack: Vec<Entry<A>>,
     dialogs: HashMap<u32, Dialog<A>>,
+    /// How many screens were on the stack when each dialog opened: it is over the screen below.
+    dialog_depth: HashMap<u32, usize>,
+    /// Dialogs taken off the reader with a screen under them, to be answered as cancelled.
+    abandoned: Vec<Dialog<A>>,
     next_screen: u32,
     next_key: u64,
     timers: Vec<(Duration, Timer<A>)>,
@@ -435,7 +439,7 @@ impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 
 impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
-        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
+        Ui { stack: Vec::new(), dialogs: HashMap::new(), dialog_depth: HashMap::new(), abandoned: Vec::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
              sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new(),
              system_ids: HashMap::new(), system_done: HashMap::new() }
     }
@@ -583,7 +587,7 @@ impl<A: 'static> Ui<A> {
         let id = ctx.screen_id();
         let names: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
         native.ask_choice(id, &names, 0)?;
-        self.dialogs.insert(id.0, Dialog::Actions(actions));
+        self.open_dialog(id.0, Dialog::Actions(actions));
         Ok(())
     }
 
@@ -657,7 +661,7 @@ impl<A: 'static> Ui<A> {
     }
 
     fn answered(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, _id: u32, value: i32) -> Result<()> {
-        let Some(dialog) = self.dialogs.remove(&screen.0) else { return Ok(()) };
+        let Some(dialog) = self.take_dialog(screen.0) else { return Ok(()) };
         match dialog {
             Dialog::Confirm(done) => done(app, ctx, value == 1),
             Dialog::Choose(done) => done(app, ctx, usize::try_from(value).ok()),
@@ -684,13 +688,39 @@ impl<A: 'static> Ui<A> {
                     self.show_menu(native, ctx, levels, cancelled)?;
                 }
             }
-            other => { self.dialogs.insert(screen.0, other); }
+            other => { self.open_dialog(screen.0, other); }
         }
         Ok(())
     }
 
+    fn open_dialog(&mut self, id: u32, dialog: Dialog<A>) {
+        self.dialogs.insert(id, dialog);
+        self.dialog_depth.entry(id).or_insert(self.stack.len());
+    }
+    fn take_dialog(&mut self, id: u32) -> Option<Dialog<A>> {
+        self.dialog_depth.remove(&id);
+        self.dialogs.remove(&id)
+    }
+    /// The screen at `i` is coming off the reader, and every dialog over it with it, unanswered.
+    fn abandon_from(&mut self, i: usize) {
+        let mut gone: Vec<u32> = self.dialog_depth.iter().filter(|&(_, &depth)| depth > i).map(|(&id, _)| id).collect();
+        gone.sort_unstable_by(|a, b| b.cmp(a));                  // the latest first
+        for id in gone { if let Some(dialog) = self.take_dialog(id) { self.abandoned.push(dialog); } }
+    }
+    /// A dialog that went with the screen under it: answered as cancelled.
+    fn cancel_dialog(app: &mut A, ctx: &mut Ctx<A>, dialog: Dialog<A>) {
+        match dialog {
+            Dialog::Confirm(done) => done(app, ctx, false),
+            Dialog::Choose(done) => done(app, ctx, None),
+            Dialog::Line(_, done) => done(app, ctx, None),
+            Dialog::Form(_, done) => done(app, ctx, None),
+            Dialog::Menu { cancelled: Some(cancelled), .. } | Dialog::Wait(Some(cancelled)) => cancelled(app, ctx, ()),
+            Dialog::Menu { .. } | Dialog::Actions(_) | Dialog::Wait(None) | Dialog::Passive => {}
+        }
+    }
+
     fn closed_dialog(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId) -> Result<()> {
-        let Some(dialog) = self.dialogs.remove(&screen.0) else { return Ok(()) };
+        let Some(dialog) = self.take_dialog(screen.0) else { return Ok(()) };
         match dialog {
             Dialog::Confirm(done) => done(app, ctx, false),
             Dialog::Choose(done) => done(app, ctx, None),
@@ -716,7 +746,7 @@ impl<A: 'static> Ui<A> {
         let (items, at) = levels.last().expect("a menu level");
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         native.ask_choice(id, &names, *at)?;
-        self.dialogs.insert(id.0, Dialog::Menu { levels, cancelled });
+        self.open_dialog(id.0, Dialog::Menu { levels, cancelled });
         Ok(())
     }
 
@@ -732,6 +762,12 @@ impl<A: 'static> Ui<A> {
             }
             if let Some(i) = (0..self.stack.len()).rev().find(|&i| !self.stack[i].screen.stands(app)) {
                 pending.push(self.close_from(native, app, i)?);
+                continue;
+            }
+            if !self.abandoned.is_empty() {
+                let mut ctx = self.ctx(None);
+                for dialog in std::mem::take(&mut self.abandoned) { Self::cancel_dialog(app, &mut ctx, dialog); }
+                pending.push(ctx);
                 continue;
             }
             let top = self.stack.last().map(|e| e.key);
@@ -803,15 +839,15 @@ impl<A: 'static> Ui<A> {
             Op::Say(text) => { native.speak(&text)?; }
             Op::SayAfter(text) => self.after_sync.push(text),
             Op::Sound(feedback) => { native.feedback(feedback.code())?; }
-            Op::Confirm(id, question, done) => { native.ask(id, &question)?; self.dialogs.insert(id.0, Dialog::Confirm(done)); }
+            Op::Confirm(id, question, done) => { native.ask(id, &question)?; self.open_dialog(id.0, Dialog::Confirm(done)); }
             Op::Choose(id, options, selected, done) => {
                 let names: Vec<&str> = options.iter().map(String::as_str).collect();
                 native.ask_choice(id, &names, selected)?;
-                self.dialogs.insert(id.0, Dialog::Choose(done));
+                self.open_dialog(id.0, Dialog::Choose(done));
             }
             Op::Line(id, prompt, initial, multi_line, done) => {
                 if multi_line { native.editor(id, &prompt, &initial)?; } else { native.value(id, &prompt, &initial)?; }
-                self.dialogs.insert(id.0, Dialog::Line(multi_line, done));
+                self.open_dialog(id.0, Dialog::Line(multi_line, done));
             }
             Op::Form(id, title, fields, done) => {
                 native.form(id, &title)?;
@@ -829,19 +865,19 @@ impl<A: 'static> Ui<A> {
                     }
                     ids.push((field, row));
                 }
-                self.dialogs.insert(id.0, Dialog::Form(ids, done));
+                self.open_dialog(id.0, Dialog::Form(ids, done));
             }
             Op::Menu(id, items, cancelled) => {
                 let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
                 native.ask_choice(id, &names, 0)?;
-                self.dialogs.insert(id.0, Dialog::Menu { levels: vec![(items, 0)], cancelled });
+                self.open_dialog(id.0, Dialog::Menu { levels: vec![(items, 0)], cancelled });
             }
-            Op::Document(id, text) => { native.document(id, &text)?; self.dialogs.insert(id.0, Dialog::Passive); }
-            Op::Message(id, text, timeout) => { native.message(id, &text, timeout)?; self.dialogs.insert(id.0, Dialog::Passive); }
-            Op::Wait(id, message, flags, cancelled) => { native.wait(id, &message, flags)?; self.dialogs.insert(id.0, Dialog::Wait(cancelled)); }
+            Op::Document(id, text) => { native.document(id, &text)?; self.open_dialog(id.0, Dialog::Passive); }
+            Op::Message(id, text, timeout) => { native.message(id, &text, timeout)?; self.open_dialog(id.0, Dialog::Passive); }
+            Op::Wait(id, message, flags, cancelled) => { native.wait(id, &message, flags)?; self.open_dialog(id.0, Dialog::Wait(cancelled)); }
             Op::SetWait(id, message) => { if self.dialogs.contains_key(&id.0) { native.set_wait(id, &message)?; } }
             Op::Progress(id, done, total) => { if self.dialogs.contains_key(&id.0) { native.progress(id, done, total)?; } }
-            Op::EndWait(id) => { if self.dialogs.remove(&id.0).is_some() { native.pop(id)?; } }
+            Op::EndWait(id) => { if self.take_dialog(id.0).is_some() { native.pop(id)?; } }
             Op::After(delay, run) => self.timers.push((delay, run)),
             Op::Home => native.home()?,
             Op::Quit => self.quit = true,
@@ -867,7 +903,7 @@ impl<A: 'static> Ui<A> {
     /// Take the screens from `at` up off the reader, drop the one at `at` (`remove`), put `new`
     /// there, and show the rest over it again (each rebuilt, row in hand kept, when it is on top).
     fn restack(&mut self, native: &mut dyn Native, app: &mut A, at: usize, remove: bool, new: Option<Entry<A>>) -> Result<Option<Entry<A>>> {
-        if let Some(entry) = self.stack.get(at) { native.pop(entry.native)?; }
+        if let Some(entry) = self.stack.get(at) { native.pop(entry.native)?; self.abandon_from(at); }
         let mut lifted: Vec<Entry<A>> = self.stack.drain(at.min(self.stack.len())..).collect();
         let removed = if remove && !lifted.is_empty() { Some(lifted.remove(0)) } else { None };
         for entry in new.into_iter().chain(lifted) {
@@ -883,6 +919,7 @@ impl<A: 'static> Ui<A> {
         let mut ctx = self.ctx(None);
         if i == 0 { native.home()?; return Ok(ctx); }
         native.pop(self.stack[i].native)?;
+        self.abandon_from(i);
         while self.stack.len() > i {
             let mut entry = self.stack.pop().expect("a screen");
             ctx.this = Some(entry.key);

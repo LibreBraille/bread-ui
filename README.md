@@ -30,7 +30,8 @@ An app is a stack of **screens** over its own state `A`:
     (another app's activity), and `foreground` (whether the app is in it);
   - the firmware's dialogs: `confirm`, `choose`, `ask_line` (or its editor), `form` (read back as
     `FormValues`), `menu` with submenus (Exit goes up a level), `document`, `message`, and `wait`
-    with progress;
+    with progress. Each is answered once: a dialog that goes with the screen under it (closed or
+    replaced) is answered as cancelled (`false`, `None`, or its `cancelled`);
   - timers with `after`, and `home` and `quit`.
 - **Other threads** reach the screens: `spawn` runs work on a thread and its callback on the app's
   thread; a `Sender` sends anything else back (progress, say). Either wakes the loop at once. A

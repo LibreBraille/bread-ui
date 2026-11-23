@@ -773,3 +773,21 @@ fn a_screen_hears_the_row_in_hand_move_but_not_its_own_land() {
 fn feedback_codes() {
     assert_eq!((Feedback::Alert.code(), Feedback::Code(3).code(), Feedback::Default.code()), (16, 3, 22));
 }
+
+#[test]
+fn a_dialog_closed_with_the_screen_under_it_is_answered_as_cancelled() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, rows_screen());
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
+        ui.push(Named("top"));
+        ui.confirm("delete?", |s: &mut State, _, yes| s.log.push(format!("confirm {yes}")));
+    })).unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
+        ui.form("details", vec![], |s: &mut State, _, values| s.log.push(format!("form {}", values.is_some())));
+    })).unwrap();
+    s.log.clear();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| ui.close())).unwrap();
+    assert_eq!(s.log, ["closed top", "form false", "confirm false"], "the screen, then its dialogs, the latest first");
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| ui.close())).unwrap();
+    assert_eq!(s.log.len(), 3, "answered once");
+}
