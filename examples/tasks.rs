@@ -47,9 +47,11 @@ fn main() -> bread_app::Result<()> {
         Some("--probe") => std::process::exit(if App::probe() { 0 } else { 3 }),
         _ => {}
     }
+    // From its menu row (a package from `cargo bread package`), or NAME ACTIVITY SERVICE.
     let arg = |i: usize, default: &str| args.get(i).cloned().unwrap_or_else(|| default.into());
-    let app = App::open(&Options { name: arg(1, "com.humanware.app.terminal"), activity: arg(2, "1").parse().unwrap_or(1),
-        service: arg(3, "com.humanware.app.terminal"), width: App::cells().or(Some(20)), widgets: true })?;
+    let options = Options::from_env().unwrap_or_else(|| Options { name: arg(1, "com.humanware.app.terminal"),
+        activity: arg(2, "1").parse().unwrap_or(1), service: arg(3, "com.humanware.app.terminal"), width: None, widgets: false });
+    let app = App::open(&Options { width: App::cells().or(Some(20)), widgets: true, ..options })?;
     let state = Tasks { tasks: Vec::new(), next: 0, by_name: false, owner: String::new(),
         loading: false, loaded: false, summary: false, syncing: None };
 
@@ -140,7 +142,7 @@ fn main() -> bread_app::Result<()> {
     }))
     .action("remind", |t: &mut Tasks, ui| {
         let left = t.tasks.iter().filter(|x| !x.done).count();
-        ui.toast(format!("{left} tasks left"), Feedback::Default);
+        ui.toast(Notice::new(format!("{left} tasks left")).sound(Feedback::Default));
         log(format!("reminded {left}"));
     })
     // A question from the notification centre a little later, over whatever app is current then;

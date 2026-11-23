@@ -68,7 +68,7 @@ impl Native for Fake {
     fn feedback(&mut self, f: i32) -> Result<bool> { self.log(format!("sound {f}")).map(|_| true) }
     fn system(&mut self, kind: SystemKind, n: &Notice) -> Result<u32> {
         self.system_next += 1;
-        self.log(format!("system {kind:?} {} {:?} {:?} {} {}", n.text, n.answers, n.details, n.sound.code(), n.urgent))?;
+        self.log(format!("system {kind:?} {} {:?} {:?} {} {}", n.text, n.answers, n.details, n.sound.code(), n.flush))?;
         Ok(self.system_next)
     }
     fn system_close(&mut self, id: u32) -> Result<()> { self.log(format!("systemclose {id}")) }
@@ -82,7 +82,7 @@ impl Native for Fake {
         self.log(format!("keys {} [{}] {unhandled}", s.0, codes.join(" ")))
     }
     fn home(&mut self) -> Result<()> { self.log("home".into()) }
-    fn toast(&mut self, t: &str, f: i32) -> Result<()> { self.log(format!("toast {t} {f}")) }
+    fn toast(&mut self, n: &Notice) -> Result<()> { self.log(format!("toast {} {} {} {}", n.text, n.sound.code(), n.flush, n.log)) }
     fn focus(&mut self, a: i32) -> Result<bool> { self.log(format!("focus {a}")).map(|_| true) }
     fn foreground(&self) -> bool { self.foreground }
     fn translate(&mut self, id: &str) -> String { if id == "Mess_Folder" { "folder".into() } else { id.into() } }
@@ -568,9 +568,9 @@ fn insert_goes_under_the_top_and_replace_swaps_a_screen_in_place() {
 fn toasts_focus_and_the_foreground_reach_the_reader_and_every_screen() {
     let (mut s, mut f) = (State::default(), Fake::default());
     let mut ui = started(&mut s, &mut f, Named("base"));
-    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| { ui.push(Named("top")); ui.toast("hi", Feedback::Boundary); ui.focus(1004); })).unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| { ui.push(Named("top")); ui.toast(Notice::new("hi").sound(Feedback::Boundary).flush()); ui.focus(1004); })).unwrap();
     let calls = f.take();
-    assert!(calls.contains(&"toast hi 21".to_string()) && calls.contains(&"focus 1004".to_string()), "{calls:?}");
+    assert!(calls.contains(&"toast hi 21 true false".to_string()) && calls.contains(&"focus 1004".to_string()), "{calls:?}");
     f.foreground = true;
     ui.input(&mut f, &mut s, Input::State).unwrap();
     assert_eq!(s.log, ["base true", "top true"], "bottom first");
@@ -701,7 +701,7 @@ fn system_dialogs_answer_their_callbacks_and_close_by_key() {
     f.take();
     ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
         ui.system_message("Saved");
-        ui.system_question(Notice::new("Delete?").answers("delete", "keep").details("Book", "A long title").urgent(),
+        ui.system_question(Notice::new("Delete?").answers("delete", "keep").details("Book", "A long title").flush(),
             |s: &mut State, _, yes| s.log.push(format!("delete {yes:?}")));
         let key = ui.system_question("Again?", |s: &mut State, _, yes| s.log.push(format!("again {yes:?}")));
         ui.system_question(Notice::new("Go?").sound(Feedback::Default), |s: &mut State, _, yes| s.log.push(format!("go {yes:?}")));

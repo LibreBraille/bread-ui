@@ -159,7 +159,7 @@ enum Op<A> {
     Push(ScreenKey, Box<dyn Screen<A>>),
     Insert(ScreenKey, Box<dyn Screen<A>>, ScreenKey),
     Replace(ScreenKey, ScreenKey, Box<dyn Screen<A>>),
-    Toast(String, Feedback),
+    Toast(Notice),
     System(u64, SystemKind, Notice, Option<Once<A, Option<bool>>>),
     CloseSystem(u64),
     Focus(i32),
@@ -234,8 +234,10 @@ impl<A> Ctx<A> {
     /// The NLS eReader's firmware plays none.
     pub fn sound(&mut self, feedback: Feedback) { self.ops.push(Op::Sound(feedback)); }
     /// A toast from the firmware's notification centre, over whatever is current, also while
-    /// the app is in the background, with a sound.
-    pub fn toast(&mut self, text: impl Into<String>, feedback: Feedback) { self.ops.push(Op::Toast(text.into(), feedback)); }
+    /// the app is in the background: `ctx.toast("Saved")`, or a [`Notice`] with a sound, `log`
+    /// or `flush`. It shows for as long as the user's toast display time (a System Settings
+    /// setting).
+    pub fn toast(&mut self, notice: impl Into<Notice>) { self.ops.push(Op::Toast(notice.into())); }
     /// A message from the notification centre ([`Notice`]), over whatever is current, also while
     /// the app is in the background. Unlike a toast it takes the user's keys until they dismiss
     /// it. Its key closes it ([`Ctx::close_system`]).
@@ -760,7 +762,7 @@ impl<A: 'static> Ui<A> {
                 ctx.this = None;
                 return Ok(Some(ctx));
             }
-            Op::Toast(text, feedback) => native.toast(&text, feedback.code())?,
+            Op::Toast(notice) => native.toast(&notice)?,
             Op::System(key, kind, notice, done) => {
                 let id = native.system(kind, &notice)?;
                 if let Some(done) = done { self.system_ids.insert(key, id); self.system_done.insert(id, done); }

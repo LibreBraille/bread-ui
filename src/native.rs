@@ -55,7 +55,7 @@ pub trait Native {
     fn backtranslate(&mut self, dots: u8) -> String;
     /// The key codes a list takes from the firmware, and whether the keys it leaves unhandled.
     fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()>;
-    fn toast(&mut self, text: &str, feedback: i32) -> Result<()>;
+    fn toast(&mut self, n: &Notice) -> Result<()>;
     /// Move focus to another menu activity (another app).
     fn focus(&mut self, activity: i32) -> Result<bool>;
     /// Whether the app is in the foreground.
@@ -119,12 +119,11 @@ impl Native for App {
         dialog.answers = n.answers.as_ref().map(|(a, b)| (a.into(), b.into()));
         dialog.details = n.details.as_ref().map(|(a, b)| (a.into(), b.into()));
         dialog.feedback = n.sound.code();
-        dialog.priority = if n.urgent { 2 } else { 1 };
         (dialog.flush, dialog.log, dialog.forced) = (n.flush, n.log, n.forced);
         App::system(self, &dialog)
     }
     fn system_close(&mut self, id: u32) -> Result<()> { App::system_close(self, id) }
-    fn toast(&mut self, text: &str, feedback: i32) -> Result<()> { App::toast(self, text, feedback, false, false) }
+    fn toast(&mut self, n: &Notice) -> Result<()> { App::toast(self, &n.text, n.sound.code(), n.flush, n.log) }
     fn focus(&mut self, activity: i32) -> Result<bool> { App::focus(self, activity) }
     fn foreground(&self) -> bool { App::state(self).map(|s| s.focused).unwrap_or(false) }
     fn home(&mut self) -> Result<()> { App::home(self) }

@@ -24,7 +24,8 @@ An app is a stack of **screens** over its own state `A`:
   - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand);
   - `say` (interrupting), `say_after` (after what the screens say once brought up to date, such as
     the row now in hand), and `sound` (a firmware tone, such as the error tone);
-  - `toast` (the firmware's notification, with a sound, also from the background), the
+  - `toast` (the firmware's notification, also from the background: text or a `Notice` with a
+    sound, `log` or `flush`; it shows for the user's toast display time setting), the
     notification centre's dialogs (`system_question` and the like, below), `focus`
     (another app's activity), and `foreground` (whether the app is in it);
   - the firmware's dialogs: `confirm`, `choose`, `ask_line` (or its editor), `form` (read back as
@@ -81,8 +82,9 @@ ui.system_question(Notice::new("Clear the done tasks?").answers("clear", "later"
 - `system_question`: the firmware's two answers or the notice's own (`answers`); true for the
   first, false for the second, `None` if the centre refused it. `details(title, text)` adds a row
   named `title` that opens `text` to read.
-- `Notice` also takes a sound, `urgent` (as the firmware's power warnings), `log` and `flush` (drops
-  the app's dialogs and toasts still waiting). Each call returns a key; `close_system` closes the
+- `Notice` also takes a sound, `log` and `flush` (drops the app's dialogs and toasts still
+  waiting). A system message or question goes ahead of toasts still waiting, as the firmware's
+  apps' do. Each call returns a key; `close_system` closes the
   dialog if it is showing (a question then answers false).
 
 The centre shows them one at a time, in the order asked, and its answers name the app but not the

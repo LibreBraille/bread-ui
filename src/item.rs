@@ -153,9 +153,11 @@ impl Feedback {
     }
 }
 
-/// A dialog from the firmware's notification centre ([`Ctx::system_question`] and the like),
-/// shown over whatever is current, this app's screens or another app's, so also while the app is
-/// in the background. Texts may be firmware message ids, shown in the device's language.
+/// What the firmware's notification centre shows ([`Ctx::toast`], [`Ctx::system_question`] and
+/// the like), over whatever is current, this app's screens or another app's, so also while the
+/// app is in the background. Texts may be firmware message ids, shown in the device's language.
+/// A toast takes its text, sound, `log` and `flush`. A system message or question goes ahead
+/// of the toasts still waiting there, as the firmware's apps' do.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,
@@ -164,8 +166,6 @@ pub struct Notice {
     /// A question's extra message: a row named by the first that opens the second.
     pub details: Option<(String, String)>,
     pub sound: Feedback,
-    /// What must not wait (the firmware's power warnings are).
-    pub urgent: bool,
     /// Kept in the centre's log.
     pub log: bool,
     /// Drops the app's dialogs and toasts still waiting at the centre.
@@ -180,7 +180,6 @@ impl Notice {
     /// A question's extra message, on a row named `title` before the answers.
     pub fn details(mut self, title: impl Into<String>, text: impl Into<String>) -> Self { self.details = Some((title.into(), text.into())); self }
     pub fn sound(mut self, sound: Feedback) -> Self { self.sound = sound; self }
-    pub fn urgent(mut self) -> Self { self.urgent = true; self }
     pub fn log(mut self) -> Self { self.log = true; self }
     pub fn flush(mut self) -> Self { self.flush = true; self }
     pub fn forced(mut self) -> Self { self.forced = true; self }
