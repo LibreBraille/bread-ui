@@ -45,7 +45,8 @@ pub trait Native {
     fn speak_after(&mut self, text: &str) -> Result<bool>;
     /// A firmware sound (FeedbackType) now.
     fn feedback(&mut self, feedback: i32) -> Result<bool>;
-    /// A braille cell as the user's table reads it ("" if it cannot).
+    /// A braille cell as the computer braille table of the device's language reads it, whatever
+    /// grade the user reads ("" if it cannot).
     fn backtranslate(&mut self, dots: u8) -> String;
     /// The key codes a list takes from the firmware, and whether the keys it leaves unhandled.
     fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()>;

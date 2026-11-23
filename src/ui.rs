@@ -568,8 +568,8 @@ impl<A: 'static> Ui<A> {
         Ok(())
     }
 
-    /// Type-ahead: the letters typed within `wait` of each other, as the user's braille table
-    /// reads them, put the row in hand on the next row starting with them (from the row in hand,
+    /// Type-ahead: the letters typed within `wait` of each other, each cell read with the computer
+    /// braille table (a letter, never a contraction: z is "z", not "as"), put the row in hand on the next row starting with them (from the row in hand,
     /// AT); one letter again and again goes through the rows starting with it. False, and the
     /// letter forgotten, when no row starts so.
     fn find_typed(&mut self, native: &mut dyn Native, i: usize, at: Option<usize>, key: Key, wait: Duration) -> Result<bool> {

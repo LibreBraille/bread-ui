@@ -99,10 +99,11 @@ alike (Space+O on Brailliants; Space+M is the menu key there and Space+H the glo
 
 Letters typed within a second of each other find the next row starting with them: "bl" goes to
 "Blueberry", and one letter again and again goes through the rows starting with it. No row starting
-so plays the invalid-key sound and forgets that letter. Letters are read with the user's braille
-table, and matched against each row's text, ignoring case. `ListScreen::type_ahead` changes the wait,
-or with `None` leaves letters to the firmware, which goes by the first letter alone. While a text
-field is being edited, letters are typing.
+so plays the invalid-key sound and forgets that letter. Each cell is read with the computer braille
+table of the device's language, never a contracted one, so the z cell is "z" (not "as") for someone
+who reads contracted braille. Letters are matched against each row's text, ignoring case.
+`ListScreen::type_ahead` changes the wait, or with `None` leaves letters to the firmware, which goes
+by the first letter alone. While a text field is being edited, letters are typing.
 
 ### The file picker
 
