@@ -1,5 +1,6 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
 use crate::item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Surface, View};
+use crate::key::Key;
 use crate::native::Native;
 use crate::picker::Picker;
 use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, WaitFlags, ROOT};
@@ -38,12 +39,18 @@ pub trait Screen<A> {
     fn menu(&self, _app: &A) -> Option<Vec<MenuItem<A>>> { None }
     /// The app came to the foreground (true) or left it. Every screen is told, bottom first.
     fn foreground(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _foreground: bool) {}
+    /// Whether a list takes the keys the firmware leaves unhandled, for [`Screen::key`].
+    fn other_keys(&self, _app: &A) -> bool { false }
+    /// A key no action of the row in hand or of the screen has: true if the screen used it, else
+    /// the firmware's invalid-key sound plays.
+    fn key(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _key: Key) -> bool { false }
 }
 
 /// A list screen from a function of the app's state.
 type Items<A> = Box<dyn Fn(&A) -> Vec<Item<A>>>;
 type Hook<A, T> = Box<dyn FnMut(&mut A, &mut Ctx<A>, T)>;
 type Test<A> = Box<dyn Fn(&A) -> bool>;
+type OnKey<A> = Box<dyn FnMut(&mut A, &mut Ctx<A>, Key) -> bool>;
 pub struct ListScreen<A> {
     items: Items<A>,
     empty: String,
@@ -51,15 +58,27 @@ pub struct ListScreen<A> {
     loaded: Option<Test<A>>,
     on_top: Option<Hook<A, ()>>,
     foreground: Option<Hook<A, bool>>,
+    on_key: Option<OnKey<A>>,
 }
 impl<A> ListScreen<A> {
     /// `items` is read again whenever the screen is; `empty` is read when it gives none.
     pub fn new(empty: impl Into<String>, items: impl Fn(&A) -> Vec<Item<A>> + 'static) -> Self {
-        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None }
+        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None, on_key: None }
     }
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
     }
+    /// An action on the menu key's menu and on `key`.
+    pub fn action_on(mut self, key: Key, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new(name, run).on(key)); self
+    }
+    /// What `key` does on this screen, with no place on the menu.
+    pub fn hotkey(mut self, key: Key, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new("", run).on(key)); self
+    }
+    /// The keys the firmware leaves unhandled ([`Screen::other_keys`]): `run` says whether it used
+    /// the key.
+    pub fn on_key(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, Key) -> bool + 'static) -> Self { self.on_key = Some(Box::new(run)); self }
     /// Whether its rows have arrived ([`Screen::loaded`]).
     pub fn loaded(mut self, loaded: impl Fn(&A) -> bool + 'static) -> Self { self.loaded = Some(Box::new(loaded)); self }
     /// Run when it comes to the top ([`Screen::on_top`]).
@@ -76,6 +95,8 @@ impl<A> Screen<A> for ListScreen<A> {
     fn loaded(&self, app: &A) -> bool { self.loaded.as_ref().is_none_or(|l| l(app)) }
     fn on_top(&mut self, app: &mut A, ui: &mut Ctx<A>) { if let Some(run) = &mut self.on_top { run(app, ui, ()); } }
     fn foreground(&mut self, app: &mut A, ui: &mut Ctx<A>, on: bool) { if let Some(run) = &mut self.foreground { run(app, ui, on); } }
+    fn other_keys(&self, _app: &A) -> bool { self.on_key.is_some() }
+    fn key(&mut self, app: &mut A, ui: &mut Ctx<A>, key: Key) -> bool { self.on_key.as_mut().is_some_and(|run| run(app, ui, key)) }
 }
 
 /// A screen on the stack, as [`Ctx::push`] returns it.
@@ -305,6 +326,8 @@ struct Entry<A> {
     row_ids: HashMap<String, u32>,
     next_row: u32,
     in_hand: Option<String>,
+    /// The key codes, and whether unhandled keys, last given to the reader.
+    keys: (Vec<u32>, bool),
 }
 impl<A> Entry<A> {
     fn row_id(&mut self, key: &str) -> u32 {
@@ -414,6 +437,7 @@ impl<A: 'static> Ui<A> {
                 if let Some(i) = self.stack.iter().position(|e| e.native == screen) { self.back(app, &mut ctx, i); }
             }
             Event::Menu { screen, .. } => self.menu_key(native, app, &mut ctx, screen)?,
+            Event::Key { screen, id, code } => self.key(native, app, &mut ctx, screen, id, Key::from_code(code))?,
             Event::Answered { screen, id, value } => self.answered(native, app, &mut ctx, screen, id, value)?,
             Event::Closed { screen, .. } => self.closed_dialog(native, app, &mut ctx, screen)?,
         }
@@ -487,11 +511,28 @@ impl<A: 'static> Ui<A> {
         }
         actions.extend(in_hand.map(|item| item.actions.clone()).unwrap_or_default());
         actions.extend(entry.screen.actions(app));
+        actions.retain(|a| !a.name.is_empty());       // only on their keys
         if actions.is_empty() { return Ok(()); }
         let id = ctx.screen_id();
         let names: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
         native.ask_choice(id, &names, 0)?;
         self.dialogs.insert(id.0, Dialog::Actions(actions));
+        Ok(())
+    }
+
+    /// A key the screen takes: the action on it of the row it came on, else of the screen, else
+    /// the screen's [`Screen::key`]; else the firmware's invalid-key sound.
+    fn key(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, id: u32, key: Key) -> Result<()> {
+        let Some(i) = self.stack.iter().position(|e| e.native == screen) else { return Ok(()) };
+        let entry = &self.stack[i];
+        let row = entry.shown.as_ref().and_then(|rows| rows.iter().find(|r| r.id == id)).map(|r| r.key.clone());
+        let action = row.and_then(|row| entry.items.iter().find(|item| item.key == row))
+            .and_then(|item| item.actions.iter().find(|a| a.key == Some(key)).cloned())
+            .or_else(|| entry.screen.actions(app).into_iter().find(|a| a.key == Some(key)));
+        ctx.this = Some(entry.key);
+        if let Some(action) = action { (action.run)(app, ctx); }
+        else if !self.stack[i].screen.key(app, ctx, key) { native.feedback(Feedback::InvalidKey.code())?; }
+        ctx.this = None;
         Ok(())
     }
 
@@ -593,23 +634,24 @@ impl<A: 'static> Ui<A> {
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
         match op {
             Op::Push(key, screen) => {
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
                 let entry = self.show_native(native, app, entry)?;
                 self.stack.push(entry);
             }
             Op::Insert(key, screen, above) => {
                 if let Some(at) = self.stack.iter().position(|e| e.key == above) {
-                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
                     self.restack(native, app, at + 1, false, Some(entry))?;
                 }
             }
             Op::Replace(old, key, screen) => {
                 let Some(at) = self.stack.iter().position(|e| e.key == old) else { return Ok(None) };
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
                 let mut gone = if at == 0 {
                     // The bottom screen is the root: it stays, showing the new screen.
                     let base = &mut self.stack[0];
-                    let gone = std::mem::replace(base, Entry { native: base.native, surface: base.surface, ..entry });
+                    let keys = std::mem::take(&mut base.keys);     // what the root list holds
+                    let gone = std::mem::replace(base, Entry { native: base.native, surface: base.surface, keys, ..entry });
                     if self.stack.len() == 1 { self.top_told = None; }
                     gone
                 } else {
@@ -756,6 +798,16 @@ impl<A: 'static> Ui<A> {
                 let flags: Vec<_> = items.iter().map(|i| match &i.kind { Kind::Field { flags, .. } => *flags, _ => Default::default() }).collect();
                 sync_list(native, entry.native, entry.shown.as_deref(), &rows, &flags, entry.in_hand.as_deref())?;
                 entry.shown = Some(rows);
+                // Every row's keys, and the screen's: the reader takes them whichever row is in hand.
+                let mut codes: Vec<u32> = items.iter().flat_map(|item| item.actions.iter())
+                    .chain(entry.screen.actions(app).iter())
+                    .filter_map(|a| a.key).flat_map(Key::codes).collect();
+                codes.sort_unstable(); codes.dedup();
+                let keys = (codes, entry.screen.other_keys(app));
+                if entry.keys != keys {
+                    native.keys(entry.native, &keys.0, keys.1)?;
+                    entry.keys = keys;
+                }
                 entry.items = items;
             }
         }

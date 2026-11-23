@@ -1,14 +1,15 @@
 //! A task list in the reader's own widgets: check boxes, actions on the menu key (rename, delete),
 //! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
 //! thread of its own behind a wait screen, about in the document reader, export and import through
-//! the file picker, a reminder toast). "deleted" is said after the row that takes the deleted
-//! one's place; clearing with none done plays the error tone. The tasks load on a thread (the list
-//! reads "loading" until they arrive); a summary row folds open to a status row and, while
-//! syncing, a progress row; the app logs coming to the foreground and leaving it. Arguments: app
-//! name, activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe`
-//! check without opening a UI.
+//! the file picker, a reminder toast). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
+//! deletes the task in hand. "deleted" is said after the row that takes the deleted one's place;
+//! clearing with none done plays the error tone. The tasks load on a thread (the list reads
+//! "loading" until they arrive); a summary row folds open to a status row and, while syncing, a
+//! progress row; the app logs coming to the foreground and leaving it. Arguments: app name,
+//! activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe` check
+//! without opening a UI.
 use bread_app::{App, Options, WaitFlags};
-use bread_ui::{run, Ctx, Feedback, Field, Item, ListScreen, MenuItem, Picker};
+use bread_ui::{run, Ctx, Feedback, Field, Item, Key, ListScreen, MenuItem, Picker};
 use std::time::Duration;
 
 struct Task { id: u32, name: String, done: bool }
@@ -58,13 +59,13 @@ fn main() -> bread_app::Result<()> {
                 .check(task.done, move |t: &mut Tasks, _, done| {
                     if let Some(task) = t.tasks.iter_mut().find(|x| x.id == id) { task.done = done; log(format!("{} done {done}", task.name)); }
                 })
-                .action("rename", move |t: &mut Tasks, ui| {
+                .action_on(Key::enter('r'), "rename", move |t: &mut Tasks, ui| {
                     let name = t.tasks.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default();
                     ui.ask_line("task", name, false, move |t: &mut Tasks, _, new| {
                         if let (Some(new), Some(task)) = (new, t.tasks.iter_mut().find(|x| x.id == id)) { log(format!("renamed to {new}")); task.name = new; }
                     });
                 })
-                .action("delete", move |_, ui| ui.confirm("delete this task?", move |t: &mut Tasks, ui, yes| {
+                .action_on(Key::backspace('d'), "delete", move |_, ui| ui.confirm("delete this task?", move |t: &mut Tasks, ui, yes| {
                     if yes { t.tasks.retain(|x| x.id != id); log("deleted"); ui.say_after("deleted"); }
                 })));
         }
@@ -87,7 +88,7 @@ fn main() -> bread_app::Result<()> {
         });
     })
     .foreground(|_, _, on| log(format!("foreground {on}")))
-    .action("add task", add_task)
+    .action_on(Key::enter('n'), "add task", add_task)
     .action("clear done", |t: &mut Tasks, ui| if t.tasks.iter().any(|x| x.done) {
         ui.confirm("clear done tasks?", |t: &mut Tasks, _, yes| if yes { t.tasks.retain(|x| !x.done); log("cleared"); });
     } else { ui.sound(Feedback::Error); ui.say("no tasks done"); log("nothing to clear"); })

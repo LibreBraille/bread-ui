@@ -65,6 +65,10 @@ impl Native for Fake {
     fn speak(&mut self, t: &str) -> Result<bool> { self.log(format!("say {t}")).map(|_| true) }
     fn speak_after(&mut self, t: &str) -> Result<bool> { self.log(format!("sayafter {t}")).map(|_| true) }
     fn feedback(&mut self, f: i32) -> Result<bool> { self.log(format!("sound {f}")).map(|_| true) }
+    fn keys(&mut self, s: ScreenId, codes: &[u32], unhandled: bool) -> Result<()> {
+        let codes: Vec<String> = codes.iter().map(|c| format!("{c:#x}")).collect();
+        self.log(format!("keys {} [{}] {unhandled}", s.0, codes.join(" ")))
+    }
     fn home(&mut self) -> Result<()> { self.log("home".into()) }
     fn toast(&mut self, t: &str, f: i32) -> Result<()> { self.log(format!("toast {t} {f}")) }
     fn focus(&mut self, a: i32) -> Result<bool> { self.log(format!("focus {a}")).map(|_| true) }
@@ -575,6 +579,51 @@ fn speech_after_waits_for_the_screens_and_sounds_play_at_once() {
     assert!(at("sound 6") < at("say now"), "{calls:?}");
     assert_eq!(calls.last().map(String::as_str), Some("sayafter pushed"), "after the top screen is shown: {calls:?}");
     assert!(at("rows") < at("sayafter pushed"));
+}
+
+#[test]
+fn keys_are_named_as_the_firmware_gives_them() {
+    assert_eq!(Key::space('r').code(), 0xf817);
+    assert_eq!(Key::enter('t').code(), 0xf89e);
+    assert_eq!(Key::backspace('d').with_enter().code(), 0xf8d9);
+    assert_eq!(Key::chord(0xc0).to_string(), "Backspace+Enter");
+    assert_eq!(Key::enter('t').to_string(), "Enter+T");
+    assert_eq!(Key::space('r').to_string(), "Space+R");
+    assert_eq!(Key::typed('r').code(), 0x2817);
+    assert_eq!(Key::from_code(0x200_f89e), Key::enter('t'), "without Space, on the NLS eReader");
+    assert_eq!(Key::from_code(0x1_2817), Key::typed('r'));
+    assert_eq!(Key::enter('t').codes(), [0xf89e, 0x200_f89e]);
+    assert_eq!(Key::space('r').codes(), [0xf817], "Space+letter always has Space");
+    assert_eq!(Key::NEXT.to_string(), "Next");
+}
+
+#[test]
+fn a_key_runs_the_row_in_hand_s_action_then_the_screen_s_then_the_catch_all() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    s.rows = rows(&[("a", "apple"), ("b", "banana")]);
+    let screen = ListScreen::new("nothing", |s: &State| s.rows.iter().map(|(k, l)| {
+        let item = Item::new(k.as_str(), l.as_str());
+        if k == "a" { item.action_on(Key::backspace('d'), "delete", |s: &mut State, _| s.log.push("delete a".into())) } else { item }
+    }).collect())
+        .action_on(Key::enter('n'), "new", |s: &mut State, _| s.log.push("new".into()))
+        .hotkey(Key::space('s'), |s: &mut State, _| s.log.push("sync".into()))
+        .on_key(|s: &mut State, _, key| { s.log.push(format!("other {key}")); key == Key::typed('x') });
+    let mut ui = started(&mut s, &mut f, screen);
+    let calls = f.take();
+    assert!(calls.contains(&"keys 0 [0xf80e 0xf859 0xf89d 0x200f859 0x200f89d] true".to_string()), "{calls:?}");
+    let key = |ui: &mut Ui<State>, f: &mut Fake, s: &mut State, id: u32, code: u32| ui.event(f, s, Event::Key { screen: ROOT, id, code }).unwrap();
+    key(&mut ui, &mut f, &mut s, 1, 0x200_f859);                  // Backspace+D on apple, without Space
+    key(&mut ui, &mut f, &mut s, 2, 0xf859);                      // on banana: not its key
+    key(&mut ui, &mut f, &mut s, 2, 0xf89d);                      // Enter+N: the screen's
+    key(&mut ui, &mut f, &mut s, 1, 0xf80e);                      // Space+S: the screen's hot key
+    key(&mut ui, &mut f, &mut s, 1, 0x282d);                      // a typed x: the catch-all uses it
+    assert_eq!(s.log, ["delete a", "other Backspace+D", "new", "sync", "other x"]);
+    assert_eq!(f.take().iter().filter(|c| c.starts_with("sound")).collect::<Vec<_>>(), ["sound 8"], "invalid key once");
+    // A hot key has no place on the menu.
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    let calls = f.take();
+    assert!(calls.iter().any(|c| c.ends_with(" delete/new 0")), "menu: delete, new; no sync: {calls:?}");
 }
 
 #[test]

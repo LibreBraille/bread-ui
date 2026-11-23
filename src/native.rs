@@ -45,6 +45,8 @@ pub trait Native {
     fn speak_after(&mut self, text: &str) -> Result<bool>;
     /// A firmware sound (FeedbackType) now.
     fn feedback(&mut self, feedback: i32) -> Result<bool>;
+    /// The key codes a list takes from the firmware, and whether the keys it leaves unhandled.
+    fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()>;
     fn toast(&mut self, text: &str, feedback: i32) -> Result<()>;
     /// Move focus to another menu activity (another app).
     fn focus(&mut self, activity: i32) -> Result<bool>;
@@ -102,6 +104,7 @@ impl Native for App {
     fn speak(&mut self, text: &str) -> Result<bool> { App::speak(self, text) }
     fn speak_after(&mut self, text: &str) -> Result<bool> { App::speak_after(self, text) }
     fn feedback(&mut self, feedback: i32) -> Result<bool> { App::feedback(self, feedback) }
+    fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()> { App::keys(self, screen, codes, unhandled) }
     fn toast(&mut self, text: &str, feedback: i32) -> Result<()> { App::toast(self, text, feedback, false, false) }
     fn focus(&mut self, activity: i32) -> Result<bool> { App::focus(self, activity) }
     fn foreground(&self) -> bool { App::state(self).map(|s| s.focused).unwrap_or(false) }

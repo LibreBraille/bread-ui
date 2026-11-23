@@ -1,5 +1,5 @@
 //! What screens are made of: rows, actions, menus and form fields.
-use crate::Ctx;
+use crate::{Ctx, Key};
 use bread_app::{SurfaceFlags, TextFlags};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -9,14 +9,17 @@ pub type Run<A> = Rc<dyn Fn(&mut A, &mut Ctx<A>)>;
 /// What a widget row tells the app: the new state, text or index.
 pub type With<A, T> = Rc<dyn Fn(&mut A, &mut Ctx<A>, T)>;
 
-/// Something the menu key offers, for the row in hand or for the screen.
-pub struct Action<A> { pub name: String, pub run: Run<A> }
+/// Something the menu key offers, for the row in hand or for the screen, and the key that runs it
+/// too, if any. One with no name is only on its key.
+pub struct Action<A> { pub name: String, pub run: Run<A>, pub key: Option<Key> }
 impl<A> Action<A> {
     pub fn new(name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
-        Action { name: name.into(), run: Rc::new(run) }
+        Action { name: name.into(), run: Rc::new(run), key: None }
     }
+    /// Also run by `key`.
+    pub fn on(mut self, key: Key) -> Self { self.key = Some(key); self }
 }
-impl<A> Clone for Action<A> { fn clone(&self) -> Self { Action { name: self.name.clone(), run: self.run.clone() } } }
+impl<A> Clone for Action<A> { fn clone(&self) -> Self { Action { name: self.name.clone(), run: self.run.clone(), key: self.key } } }
 
 /// What kind of native row an [`Item`] is.
 pub enum Kind<A> {
@@ -92,6 +95,14 @@ impl<A> Item<A> {
     /// An action for the menu key while this row is in hand.
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
+    }
+    /// An action on the menu key's menu and on `key`, while the row is in hand.
+    pub fn action_on(mut self, key: Key, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new(name, run).on(key)); self
+    }
+    /// What `key` does while the row is in hand, with no place on the menu.
+    pub fn hotkey(mut self, key: Key, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.actions.push(Action::new("", run).on(key)); self
     }
     /// The row's text, then its detail (untranslated).
     pub fn line(&self) -> String {

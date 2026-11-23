@@ -36,6 +36,7 @@ An app is a stack of **screens** over its own state `A`:
 - **Every screen is told** when the app comes to the foreground or leaves it.
 - **`pick`** opens the file picker (`Picker::file`, `folder` or `save`), described below.
 - **The menu key** offers the row in hand's actions, then the screen's.
+- **Hot keys** run actions too (below).
 - **The bottom screen** is the root list: Exit on it goes to the device's home screen and the app
   keeps running.
 
@@ -53,9 +54,8 @@ bread_ui::run(app, Notes { notes: Vec::new() }, screen)
 ### What the firmware does not have
 
 Some things the Orbit and BrailleSense SDKs do have no place here:
-- **Access letters and Space-with-letter hot keys:**
-  - the firmware's rows carry no access key, and its lists find rows by first letter themselves;
-  - widget screens report activation, focus, the menu key and Exit, but no other keys.
+- **Access letters:** the firmware's rows carry no access key, and its lists find rows by first
+  letter themselves.
 - **A spoken screen title:** the firmware shows and speaks rows, never a container's title.
 - **A dialog's default answer, a choice's title, a line's hint:** a question starts on its text
   (so it is read), and the choice and line dialogs have nowhere for a title or hint.
@@ -64,6 +64,35 @@ Some things the Orbit and BrailleSense SDKs do have no place here:
 
 The NLS eReader's firmware plays no tones (`sound`, or a toast's) and, without Cellshock's
 nls-speech, says nothing.
+
+### Hot keys
+
+A row's or a screen's action can also be on a key, and a key can run something with no place on
+the menu:
+
+```rust
+Item::new(id, name).action_on(Key::backspace('d'), "delete", delete)   // while the row is in hand
+ListScreen::new(..).action_on(Key::enter('n'), "add task", add)        // anywhere on the screen
+    .hotkey(Key::space('s'), sync)                                     // not on the menu
+    .on_key(|app, ui, key| false)                                      // keys the firmware leaves
+```
+
+- **Keys** are braille chords with Space: `Key::space('r')`, `Key::enter('t')`,
+  `Key::backspace('d')`, `.with_enter()` and `.with_backspace()` (Backspace and Enter together),
+  `Key::chord(dots)` for any dots; also `Key::typed('r')` (a letter alone, which a list otherwise
+  uses to find rows) and the thumb keys (`Key::NEXT` ...). `Display` names them ("Enter+T").
+- **Space:** in computer braille, Enter or Backspace with a letter needs Space or it is typed; in
+  contracted braille it may be left out. Either way it is the same key here.
+- **The keys are the app's** before the firmware sees them, so they can be ones the firmware uses
+  (Enter+T shows the time on its own); the screen's keys are taken whichever row is in hand, and
+  one the row in hand lacks gets the firmware's invalid-key sound. The firmware keeps them while a
+  text field is being edited.
+- **`on_key`** gets the keys nothing in the firmware handles (no list command, not Exit, none of the
+  device's global commands), in place of the invalid-key sound when it returns true.
+
+On the NLS eReader, these chords already mean something on a list: Space with A, E, G, H, L or M;
+Enter alone, or with D, E, L, P or T, and Enter with some dots (speech speed). Other models are
+alike (Space+O on Brailliants; Space+M is the menu key there and Space+H the global shortcuts).
 
 ### The file picker
 

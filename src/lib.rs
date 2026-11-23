@@ -7,7 +7,7 @@
 //! Callbacks act through [`Ctx`]: push and close screens, put the row in hand, speak, and open the
 //! firmware's dialogs — questions, choices, lines of text, forms, menus, documents, messages and
 //! wait screens — and pick files ([`Picker`]). The menu key offers the row in hand's actions,
-//! then the screen's.
+//! then the screen's; an action can also be on a [`Key`].
 //!
 //! ```no_run
 //! use bread_ui::{run, Item, ListScreen};
@@ -25,12 +25,14 @@
 //! ```
 
 mod item;
+mod key;
 mod native;
 mod picker;
 mod run;
 mod ui;
 
 pub use item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Run, Surface, View, With};
+pub use key::Key;
 pub use native::Native;
 pub use picker::{ignored, Pick, Picker, Root, INTERNAL};
 pub use run::run;
