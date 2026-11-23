@@ -2,10 +2,11 @@
 //! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
 //! thread of its own behind a wait screen, about in the document reader, export and import through
 //! the file picker, a reminder toast). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
-//! deletes the task in hand. "deleted" is said after the row that takes the deleted one's place;
-//! clearing with none done plays the error tone. The tasks load on a thread (the list reads
-//! "loading" until they arrive); a summary row folds open to a status row and, while syncing, a
-//! progress row; the app logs coming to the foreground and leaving it. Arguments: app name,
+//! deletes the task in hand; letters typed quickly find a row. "deleted" is said after the row that
+//! takes the deleted one's place; clearing with none done plays the error tone. The tasks load on
+//! a thread (the list reads "loading" until they arrive). A summary row opens the counts on Enter
+//! and folds on Enter+O and Enter+C (or the menu key) to a status row and, while syncing, a
+//! progress row. The app logs coming to the foreground and leaving it. Arguments: app name,
 //! activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe` check
 //! without opening a UI.
 use bread_app::{App, Options, WaitFlags};
@@ -70,7 +71,9 @@ fn main() -> bread_app::Result<()> {
                 })));
         }
         let done = t.tasks.iter().filter(|x| x.done).count();
-        items.push(Item::new("summary", "summary").fold(t.summary, |t: &mut Tasks, _, open| { t.summary = open; log(format!("summary {open}")); }));
+        let counts = format!("{} tasks, {done} done", t.tasks.len());
+        items.push(Item::new("summary", "summary").open(move |_, ui| ui.document(counts.clone()))
+            .fold(t.summary, |t: &mut Tasks, _, open| { t.summary = open; log(format!("summary {open}")); }));
         if t.summary {
             items.push(Item::new("count", format!("{done} of {} done", t.tasks.len())).status(true));
             if let Some((step, total)) = t.syncing { items.push(Item::new("sync", "sync").progress(step, total)); }
@@ -78,6 +81,7 @@ fn main() -> bread_app::Result<()> {
         items
     })
     .loaded(|t: &Tasks| t.loaded)
+    .fold_keys(Key::enter('o'), Key::enter('c'))
     // Load the tasks on a thread (here a pause standing in for reading them), the first time.
     .on_top(|t: &mut Tasks, ui| if !t.loading {
         t.loading = true;

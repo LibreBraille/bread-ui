@@ -38,10 +38,11 @@ pub enum Kind<A> {
     Status { announce: bool },
     /// A progress row: the text, then how far along (`done` of `total`) and what step it is on.
     Progress { done: u32, total: u32, step: Option<String> },
-    /// A row whose rows under it show or not: Enter (or show and hide on the menu key) tells the
-    /// app the new state, and the app gives the rows under it or not.
-    Fold { expanded: bool, fold: With<A, bool> },
 }
+
+/// A row that folds ([`Item::fold`]): whether the rows under it show, and what to tell the app.
+pub struct Fold<A> { pub expanded: bool, pub fold: With<A, bool> }
+impl<A> Clone for Fold<A> { fn clone(&self) -> Self { Fold { expanded: self.expanded, fold: self.fold.clone() } } }
 
 /// One row of a list screen, read again whenever the screen is.
 pub struct Item<A> {
@@ -55,12 +56,14 @@ pub struct Item<A> {
     pub kind: Kind<A>,
     /// Its own actions, first on the menu key's menu while it is in hand.
     pub actions: Vec<Action<A>>,
+    /// Whether the rows under it show, if it folds.
+    pub fold: Option<Fold<A>>,
 }
 
 impl<A> Item<A> {
     /// A row to read.
     pub fn new(key: impl Into<String>, text: impl Into<String>) -> Self {
-        Item { key: key.into(), text: text.into(), detail: String::new(), kind: Kind::Plain, actions: Vec::new() }
+        Item { key: key.into(), text: text.into(), detail: String::new(), kind: Kind::Plain, actions: Vec::new(), fold: None }
     }
     pub fn detail(mut self, detail: impl Into<String>) -> Self { self.detail = detail.into(); self }
     /// Enter runs `run`.
@@ -87,10 +90,13 @@ impl<A> Item<A> {
         if let Kind::Progress { step: s, .. } = &mut self.kind { *s = Some(step.into()); }
         self
     }
-    /// A row that folds, `expanded` or not; `fold` gets the new state. The firmware has no words
-    /// for the state: say it in [`Item::detail`] if the rows under it do not.
+    /// A row that folds, `expanded` or not: `fold` gets the new state, and the app gives the rows
+    /// under it or not. Show and hide are first on the menu key's menu, and on the screen's fold
+    /// keys ([`crate::ListScreen::fold_keys`]); Enter folds too, unless the row does something else
+    /// on Enter ([`Item::open`], or a widget). The firmware has no words for the state: say it in
+    /// [`Item::detail`] if the rows under it do not.
     pub fn fold(mut self, expanded: bool, fold: impl Fn(&mut A, &mut Ctx<A>, bool) + 'static) -> Self {
-        self.kind = Kind::Fold { expanded, fold: Rc::new(fold) }; self
+        self.fold = Some(Fold { expanded, fold: Rc::new(fold) }); self
     }
     /// An action for the menu key while this row is in hand.
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {

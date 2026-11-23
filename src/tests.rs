@@ -65,8 +65,13 @@ impl Native for Fake {
     fn speak(&mut self, t: &str) -> Result<bool> { self.log(format!("say {t}")).map(|_| true) }
     fn speak_after(&mut self, t: &str) -> Result<bool> { self.log(format!("sayafter {t}")).map(|_| true) }
     fn feedback(&mut self, f: i32) -> Result<bool> { self.log(format!("sound {f}")).map(|_| true) }
+    fn backtranslate(&mut self, dots: u8) -> String {
+        ('a'..='z').find(|&c| Key::typed(c).dots() == Some(dots)).map(String::from).unwrap_or_default()
+    }
     fn keys(&mut self, s: ScreenId, codes: &[u32], unhandled: bool) -> Result<()> {
-        let codes: Vec<String> = codes.iter().map(|c| format!("{c:#x}")).collect();
+        // Typed letters (type-ahead, on every list) are left out of the log, and a list taking only them.
+        let codes: Vec<String> = codes.iter().filter(|&&c| c & !0x100ff != 0x2800).map(|c| format!("{c:#x}")).collect();
+        if codes.is_empty() && !unhandled { return Ok(()); }
         self.log(format!("keys {} [{}] {unhandled}", s.0, codes.join(" ")))
     }
     fn home(&mut self) -> Result<()> { self.log("home".into()) }
@@ -624,6 +629,62 @@ fn a_key_runs_the_row_in_hand_s_action_then_the_screen_s_then_the_catch_all() {
     ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
     let calls = f.take();
     assert!(calls.iter().any(|c| c.ends_with(" delete/new 0")), "menu: delete, new; no sync: {calls:?}");
+}
+
+#[test]
+fn letters_typed_quickly_find_a_row_and_one_letter_again_goes_through_its_rows() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    s.rows = rows(&[("1", "apple"), ("2", "banana"), ("3", "Blueberry"), ("4", "bread"), ("5", "cherry")]);
+    let screen = ListScreen::new("nothing", |s: &State| s.rows.iter().map(|(k, l)| Item::new(k.as_str(), l.as_str())).collect())
+        .type_ahead(Some(Duration::from_millis(300)));
+    let mut ui = started(&mut s, &mut f, screen);
+    f.take();
+    let mut row = 1;                                          // apple in hand
+    let typed = |ui: &mut Ui<State>, f: &mut Fake, s: &mut State, letter: char, row: &mut u32| {
+        ui.event(f, s, Event::Key { screen: ROOT, id: *row, code: Key::typed(letter).code() }).unwrap();
+        let calls = f.take();
+        if let Some(i) = calls.iter().find_map(|c| c.strip_prefix("cursor 0 ")) { *row = i.parse::<u32>().unwrap() + 1; }
+        calls
+    };
+    typed(&mut ui, &mut f, &mut s, 'b', &mut row); assert_eq!(row, 2, "b: banana");
+    typed(&mut ui, &mut f, &mut s, 'l', &mut row); assert_eq!(row, 3, "bl: Blueberry, whatever its case");
+    std::thread::sleep(Duration::from_millis(400));
+    typed(&mut ui, &mut f, &mut s, 'b', &mut row); assert_eq!(row, 4, "a pause starts again: the next b, bread");
+    typed(&mut ui, &mut f, &mut s, 'b', &mut row); assert_eq!(row, 2, "b again: on through the b rows, round to banana");
+    let calls = typed(&mut ui, &mut f, &mut s, 'z', &mut row);
+    assert_eq!((row, calls), (2, vec!["sound 8".to_string()]), "no row starts bbz: the invalid-key sound");
+    typed(&mut ui, &mut f, &mut s, 'b', &mut row); assert_eq!(row, 3, "the z is forgotten: b again");
+}
+
+#[test]
+fn a_folding_row_can_open_on_enter_and_folds_on_the_screen_s_keys() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let (show, hide) = (Key::space('o'), Key::backspace('o'));
+    let screen = |keys: Option<(Key, Key)>| {
+        let screen = ListScreen::new("nothing", |s: &State| {
+            let mut rows = vec![Item::new("f", "fruit").open(|s: &mut State, _| s.log.push("open".into()))
+                .fold(s.check, |s: &mut State, _, open| { s.check = open; s.log.push(format!("fold {open}")); })];
+            if s.check { rows.push(Item::new("a", "apple")); }
+            rows
+        });
+        match keys { Some((show, hide)) => screen.fold_keys(show, hide), None => screen }
+    };
+    let mut ui = started(&mut s, &mut f, screen(Some((show, hide))));
+    assert!(f.take().contains(&"keys 0 [0xf815 0xf855 0x200f855] false".to_string()), "the fold keys are taken");
+    ui.event(&mut f, &mut s, Event::Activated { screen: ROOT, id: 1 }).unwrap();
+    let key = |ui: &mut Ui<State>, f: &mut Fake, s: &mut State, key: Key| ui.event(f, s, Event::Key { screen: ROOT, id: 1, code: key.code() }).unwrap();
+    key(&mut ui, &mut f, &mut s, show);
+    key(&mut ui, &mut f, &mut s, hide);
+    assert_eq!(s.log, ["open", "fold true", "fold false"], "Enter opens; the keys fold");
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    assert!(f.take().iter().any(|c| c.ends_with(" Mess_Show 0")), "show is on the menu too");
+    // One key for both: by turns.
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, screen(Some((show, show))));
+    key(&mut ui, &mut f, &mut s, show);
+    key(&mut ui, &mut f, &mut s, show);
+    assert_eq!(s.log, ["fold true", "fold false"]);
 }
 
 #[test]

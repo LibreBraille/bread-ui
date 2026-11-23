@@ -45,6 +45,8 @@ pub trait Native {
     fn speak_after(&mut self, text: &str) -> Result<bool>;
     /// A firmware sound (FeedbackType) now.
     fn feedback(&mut self, feedback: i32) -> Result<bool>;
+    /// A braille cell as the user's table reads it ("" if it cannot).
+    fn backtranslate(&mut self, dots: u8) -> String;
     /// The key codes a list takes from the firmware, and whether the keys it leaves unhandled.
     fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()>;
     fn toast(&mut self, text: &str, feedback: i32) -> Result<()>;
@@ -105,6 +107,7 @@ impl Native for App {
     fn speak_after(&mut self, text: &str) -> Result<bool> { App::speak_after(self, text) }
     fn feedback(&mut self, feedback: i32) -> Result<bool> { App::feedback(self, feedback) }
     fn keys(&mut self, screen: ScreenId, codes: &[u32], unhandled: bool) -> Result<()> { App::keys(self, screen, codes, unhandled) }
+    fn backtranslate(&mut self, dots: u8) -> String { App::backtranslate(self, dots).unwrap_or_default() }
     fn toast(&mut self, text: &str, feedback: i32) -> Result<()> { App::toast(self, text, feedback, false, false) }
     fn focus(&mut self, activity: i32) -> Result<bool> { App::focus(self, activity) }
     fn foreground(&self) -> bool { App::state(self).map(|s| s.focused).unwrap_or(false) }

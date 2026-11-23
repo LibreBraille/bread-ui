@@ -1,5 +1,5 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
-use crate::item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Surface, View};
+use crate::item::{Action, Feedback, Field, Fold, FormValues, Item, Kind, MenuItem, Surface, View};
 use crate::key::Key;
 use crate::native::Native;
 use crate::picker::Picker;
@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One screen of the stack: a native list, or a surface the app draws. Screens see the app's
 /// state `A` and act on the stack through [`Ctx`].
@@ -39,6 +39,13 @@ pub trait Screen<A> {
     fn menu(&self, _app: &A) -> Option<Vec<MenuItem<A>>> { None }
     /// The app came to the foreground (true) or left it. Every screen is told, bottom first.
     fn foreground(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _foreground: bool) {}
+    /// How long a list waits for the next letter typed to find a row: typing "bl" goes to the
+    /// first row starting "bl", and one letter again and again goes through the rows starting with
+    /// it. `None` leaves letters to the firmware, which goes by the first letter only.
+    fn type_ahead(&self, _app: &A) -> Option<Duration> { Some(TYPE_AHEAD) }
+    /// Keys that show and hide the rows under a folding row in hand ([`Item::fold`]); the same key
+    /// twice shows or hides by turns.
+    fn fold_keys(&self, _app: &A) -> Option<(Key, Key)> { None }
     /// Whether a list takes the keys the firmware leaves unhandled, for [`Screen::key`].
     fn other_keys(&self, _app: &A) -> bool { false }
     /// A key no action of the row in hand or of the screen has: true if the screen used it, else
@@ -59,11 +66,14 @@ pub struct ListScreen<A> {
     on_top: Option<Hook<A, ()>>,
     foreground: Option<Hook<A, bool>>,
     on_key: Option<OnKey<A>>,
+    type_ahead: Option<Duration>,
+    fold_keys: Option<(Key, Key)>,
 }
 impl<A> ListScreen<A> {
     /// `items` is read again whenever the screen is; `empty` is read when it gives none.
     pub fn new(empty: impl Into<String>, items: impl Fn(&A) -> Vec<Item<A>> + 'static) -> Self {
-        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None, on_key: None }
+        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None, on_key: None,
+                     type_ahead: Some(TYPE_AHEAD), fold_keys: None }
     }
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
@@ -76,6 +86,11 @@ impl<A> ListScreen<A> {
     pub fn hotkey(mut self, key: Key, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new("", run).on(key)); self
     }
+    /// How long to wait for the next letter typed ([`Screen::type_ahead`]; one second by default),
+    /// or `None` for the firmware's first-letter navigation.
+    pub fn type_ahead(mut self, wait: Option<Duration>) -> Self { self.type_ahead = wait; self }
+    /// Keys that show and hide a folding row's rows ([`Screen::fold_keys`]).
+    pub fn fold_keys(mut self, show: Key, hide: Key) -> Self { self.fold_keys = Some((show, hide)); self }
     /// The keys the firmware leaves unhandled ([`Screen::other_keys`]): `run` says whether it used
     /// the key.
     pub fn on_key(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, Key) -> bool + 'static) -> Self { self.on_key = Some(Box::new(run)); self }
@@ -96,6 +111,8 @@ impl<A> Screen<A> for ListScreen<A> {
     fn on_top(&mut self, app: &mut A, ui: &mut Ctx<A>) { if let Some(run) = &mut self.on_top { run(app, ui, ()); } }
     fn foreground(&mut self, app: &mut A, ui: &mut Ctx<A>, on: bool) { if let Some(run) = &mut self.foreground { run(app, ui, on); } }
     fn other_keys(&self, _app: &A) -> bool { self.on_key.is_some() }
+    fn type_ahead(&self, _app: &A) -> Option<Duration> { self.type_ahead }
+    fn fold_keys(&self, _app: &A) -> Option<(Key, Key)> { self.fold_keys }
     fn key(&mut self, app: &mut A, ui: &mut Ctx<A>, key: Key) -> bool { self.on_key.as_mut().is_some_and(|run| run(app, ui, key)) }
 }
 
@@ -315,6 +332,8 @@ impl Shown {
 
 const EMPTY_KEY: &str = "\0empty";
 const LOADING: &str = "Mess_Loading";
+/// How long a list waits for the next letter of a row's start.
+const TYPE_AHEAD: Duration = Duration::from_secs(1);
 
 struct Entry<A> {
     key: ScreenKey,
@@ -328,6 +347,9 @@ struct Entry<A> {
     in_hand: Option<String>,
     /// The key codes, and whether unhandled keys, last given to the reader.
     keys: (Vec<u32>, bool),
+    /// Letters typed to find a row, and when the last came.
+    typed: String,
+    typed_at: Option<Instant>,
 }
 impl<A> Entry<A> {
     fn row_id(&mut self, key: &str) -> u32 {
@@ -486,9 +508,9 @@ impl<A: 'static> Ui<A> {
         let Some(item) = entry.items.get(index) else { return Ok(()) };
         ctx.this = Some(entry.key);
         match &item.kind {
-            Kind::Plain | Kind::Status { .. } | Kind::Progress { .. } => {}
+            Kind::Plain => if let Some(Fold { expanded, fold }) = item.fold.clone() { fold(app, ctx, !expanded); },
+            Kind::Status { .. } | Kind::Progress { .. } => {}
             Kind::Open(run) => { let run = run.clone(); run(app, ctx); }
-            Kind::Fold { expanded, fold } => { let (fold, open) = (fold.clone(), !*expanded); fold(app, ctx, open); }
             Kind::Check { toggle, .. } => { let (toggle, on) = (toggle.clone(), native.toggle(screen, id)?); toggle(app, ctx, on); }
             Kind::Field { commit, .. } => { let (commit, value) = (commit.clone(), native.text(screen, id)?); commit(app, ctx, value); }
             Kind::Choice { chosen, .. } => { let (chosen, index) = (chosen.clone(), native.choice(screen, id)?); chosen(app, ctx, index); }
@@ -505,9 +527,8 @@ impl<A: 'static> Ui<A> {
         }
         let in_hand = entry.in_hand.as_ref().and_then(|key| entry.items.iter().find(|i| &i.key == key));
         let mut actions: Vec<Action<A>> = Vec::new();
-        if let Some(Item { kind: Kind::Fold { expanded, fold }, .. }) = in_hand {
-            let (fold, open) = (fold.clone(), !*expanded);
-            actions.push(Action::new(if open { "Mess_Show" } else { "Mess_Hide" }, move |app, ui| fold(app, ui, open)));
+        if let Some(Fold { expanded, fold }) = in_hand.and_then(|item| item.fold.clone()) {
+            actions.push(Action::new(if expanded { "Mess_Hide" } else { "Mess_Show" }, move |app, ui| fold(app, ui, !expanded)));
         }
         actions.extend(in_hand.map(|item| item.actions.clone()).unwrap_or_default());
         actions.extend(entry.screen.actions(app));
@@ -520,20 +541,62 @@ impl<A: 'static> Ui<A> {
         Ok(())
     }
 
-    /// A key the screen takes: the action on it of the row it came on, else of the screen, else
-    /// the screen's [`Screen::key`]; else the firmware's invalid-key sound.
+    /// A key the screen takes: the action on it of the row it came on, else of the screen; else a
+    /// fold key on a folding row; else a letter finding a row; else the screen's [`Screen::key`];
+    /// else the firmware's invalid-key sound.
     fn key(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, id: u32, key: Key) -> Result<()> {
         let Some(i) = self.stack.iter().position(|e| e.native == screen) else { return Ok(()) };
         let entry = &self.stack[i];
-        let row = entry.shown.as_ref().and_then(|rows| rows.iter().find(|r| r.id == id)).map(|r| r.key.clone());
-        let action = row.and_then(|row| entry.items.iter().find(|item| item.key == row))
-            .and_then(|item| item.actions.iter().find(|a| a.key == Some(key)).cloned())
+        let at = entry.shown.as_ref().and_then(|rows| rows.iter().position(|r| r.id == id));
+        let item = at.and_then(|n| entry.items.get(n));
+        let action = item.and_then(|item| item.actions.iter().find(|a| a.key == Some(key)).cloned())
             .or_else(|| entry.screen.actions(app).into_iter().find(|a| a.key == Some(key)));
+        let fold = match (item.and_then(|item| item.fold.clone()), entry.screen.fold_keys(app)) {
+            (Some(fold), Some((show, hide))) if key == show || key == hide =>
+                Some((fold.fold, if show == hide { !fold.expanded } else { key == show })),
+            _ => None,
+        };
+        let wait = entry.screen.type_ahead(app);
         ctx.this = Some(entry.key);
         if let Some(action) = action { (action.run)(app, ctx); }
-        else if !self.stack[i].screen.key(app, ctx, key) { native.feedback(Feedback::InvalidKey.code())?; }
+        else if let Some((fold, show)) = fold { fold(app, ctx, show); }
+        else if !(key.is_typed() && wait.is_some() && self.find_typed(native, i, at, key, wait.unwrap_or_default())?)
+            && !self.stack[i].screen.key(app, ctx, key) {
+            native.feedback(Feedback::InvalidKey.code())?;
+        }
         ctx.this = None;
         Ok(())
+    }
+
+    /// Type-ahead: the letters typed within `wait` of each other, as the user's braille table
+    /// reads them, put the row in hand on the next row starting with them (from the row in hand,
+    /// AT); one letter again and again goes through the rows starting with it. False, and the
+    /// letter forgotten, when no row starts so.
+    fn find_typed(&mut self, native: &mut dyn Native, i: usize, at: Option<usize>, key: Key, wait: Duration) -> Result<bool> {
+        let Some(dots) = key.dots() else { return Ok(false) };
+        let letter = native.backtranslate(dots).to_lowercase();
+        let entry = &mut self.stack[i];
+        if letter.trim().is_empty() || entry.items.is_empty() { return Ok(false); }
+        let now = Instant::now();
+        if entry.typed_at.is_none_or(|then| now.duration_since(then) > wait) { entry.typed.clear(); }
+        entry.typed_at = Some(now);
+        entry.typed.push_str(&letter);
+        let starts: Vec<String> = entry.items.iter().map(|item| item.text.trim_start().to_lowercase()).collect();
+        let from = at.unwrap_or(0);
+        let find = |prefix: &str, start: usize| (0..starts.len()).map(|k| (start + k) % starts.len()).find(|&r| starts[r].starts_with(prefix));
+        let typed = entry.typed.clone();
+        let mut chars = typed.chars();
+        let first = chars.next().map(String::from).unwrap_or_default();
+        let found = if typed == first { find(&typed, from + 1) } else {
+            find(&typed, from).or_else(|| if chars.all(|c| first.starts_with(c)) { find(&first, from + 1) } else { None })
+        };
+        let Some(row) = found else {
+            entry.typed.truncate(typed.len() - letter.len());
+            return Ok(false);
+        };
+        if Some(row) != at { native.cursor(entry.native, row)?; }
+        entry.in_hand = Some(entry.items[row].key.clone());
+        Ok(true)
     }
 
     fn answered(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, _id: u32, value: i32) -> Result<()> {
@@ -634,19 +697,19 @@ impl<A: 'static> Ui<A> {
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
         match op {
             Op::Push(key, screen) => {
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                 let entry = self.show_native(native, app, entry)?;
                 self.stack.push(entry);
             }
             Op::Insert(key, screen, above) => {
                 if let Some(at) = self.stack.iter().position(|e| e.key == above) {
-                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
+                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                     self.restack(native, app, at + 1, false, Some(entry))?;
                 }
             }
             Op::Replace(old, key, screen) => {
                 let Some(at) = self.stack.iter().position(|e| e.key == old) else { return Ok(None) };
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default() };
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                 let mut gone = if at == 0 {
                     // The bottom screen is the root: it stays, showing the new screen.
                     let base = &mut self.stack[0];
@@ -779,7 +842,7 @@ impl<A: 'static> Ui<A> {
                 let entry = &mut self.stack[i];
                 let mut rows: Vec<Shown> = items.iter().zip(&details).map(|(item, detail)| {
                     let shape = match &item.kind {
-                        Kind::Plain | Kind::Open(_) | Kind::Fold { .. } => Shape::Plain,
+                        Kind::Plain | Kind::Open(_) => Shape::Plain,
                         Kind::Status { announce } => Shape::Status(
                             if detail.is_empty() { item.text.clone() } else { format!("{}, {detail}", item.text) }, *announce),
                         Kind::Progress { done, total, step } => Shape::Progress { step_row: step.is_some(), done: *done, total: *total, step: step.clone() },
@@ -802,6 +865,10 @@ impl<A: 'static> Ui<A> {
                 let mut codes: Vec<u32> = items.iter().flat_map(|item| item.actions.iter())
                     .chain(entry.screen.actions(app).iter())
                     .filter_map(|a| a.key).flat_map(Key::codes).collect();
+                if let Some((show, hide)) = entry.screen.fold_keys(app).filter(|_| items.iter().any(|item| item.fold.is_some())) {
+                    codes.extend(show.codes()); codes.extend(hide.codes());
+                }
+                if entry.screen.type_ahead(app).is_some() { codes.extend((1..=255).flat_map(|dots| Key::typed_dots(dots).codes())); }
                 codes.sort_unstable(); codes.dedup();
                 let keys = (codes, entry.screen.other_keys(app));
                 if entry.keys != keys {

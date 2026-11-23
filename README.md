@@ -8,7 +8,8 @@ An app is a stack of **screens** over its own state `A`:
 
 - **A screen says what it shows** (`View`): a list of `Item`s, or a surface it draws itself.
   - Items are action rows, check boxes, inline text fields, choices, rows to read, status rows,
-    progress rows, and rows that fold (Enter shows or hides the rows under them).
+    progress rows. Any row can fold: show and hide are on the menu key and on the keys the screen
+    chooses (`fold_keys`), and Enter folds too unless the row does something else on Enter.
   - Each has a key that keeps the row in hand across changes.
   - Each can have actions for the menu key.
 - **After everything that happens**, meaning an event, a key or a timer, the top screen's view is
@@ -36,7 +37,7 @@ An app is a stack of **screens** over its own state `A`:
 - **Every screen is told** when the app comes to the foreground or leaves it.
 - **`pick`** opens the file picker (`Picker::file`, `folder` or `save`), described below.
 - **The menu key** offers the row in hand's actions, then the screen's.
-- **Hot keys** run actions too (below).
+- **Hot keys** run actions too, and letters typed quickly find a row (below).
 - **The bottom screen** is the root list: Exit on it goes to the device's home screen and the app
   keeps running.
 
@@ -54,8 +55,8 @@ bread_ui::run(app, Notes { notes: Vec::new() }, screen)
 ### What the firmware does not have
 
 Some things the Orbit and BrailleSense SDKs do have no place here:
-- **Access letters:** the firmware's rows carry no access key, and its lists find rows by first
-  letter themselves.
+- **Access letters:** the firmware's rows carry no access key; letters find rows by their start
+  instead (type-ahead, below).
 - **A spoken screen title:** the firmware shows and speaks rows, never a container's title.
 - **A dialog's default answer, a choice's title, a line's hint:** a question starts on its text
   (so it is read), and the choice and line dialogs have nowhere for a title or hint.
@@ -93,6 +94,15 @@ ListScreen::new(..).action_on(Key::enter('n'), "add task", add)        // anywhe
 On the NLS eReader, these chords already mean something on a list: Space with A, E, G, H, L or M;
 Enter alone, or with D, E, L, P or T, and Enter with some dots (speech speed). Other models are
 alike (Space+O on Brailliants; Space+M is the menu key there and Space+H the global shortcuts).
+
+### Type-ahead
+
+Letters typed within a second of each other find the next row starting with them: "bl" goes to
+"Blueberry", and one letter again and again goes through the rows starting with it. No row starting
+so plays the invalid-key sound and forgets that letter. Letters are read with the user's braille
+table, and matched against each row's text, ignoring case. `ListScreen::type_ahead` changes the wait,
+or with `None` leaves letters to the firmware, which goes by the first letter alone. While a text
+field is being edited, letters are typing.
 
 ### The file picker
 

@@ -31,7 +31,7 @@ mod picker;
 mod run;
 mod ui;
 
-pub use item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Run, Surface, View, With};
+pub use item::{Action, Feedback, Field, Fold, FormValues, Item, Kind, MenuItem, Run, Surface, View, With};
 pub use key::Key;
 pub use native::Native;
 pub use picker::{ignored, Pick, Picker, Root, INTERNAL};

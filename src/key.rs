@@ -41,7 +41,11 @@ impl Key {
     pub const fn with_backspace(self) -> Key { if self.is_chord() { Key(self.0 | BACKSPACE as u32) } else { self } }
     /// A letter typed on its own. A list uses letters to move to the row they start; a screen
     /// that takes one gives that up for it.
-    pub fn typed(letter: char) -> Key { Key(CHAR | letter_dots(letter) as u32) }
+    pub fn typed(letter: char) -> Key { Key::typed_dots(letter_dots(letter)) }
+    /// Dots typed on their own, as a character.
+    pub const fn typed_dots(dots: u8) -> Key { Key(CHAR | dots as u32) }
+    /// Whether it is a character typed on its own.
+    pub const fn is_typed(self) -> bool { self.0 & !0xFF == CHAR }
     /// A key by the firmware's code, as an app receives it.
     pub const fn from_code(code: u32) -> Key {
         if code & 0xFF00 == CHORD { Key(code & !FAKE_SPACE) }
@@ -60,6 +64,7 @@ impl Key {
     pub(crate) fn codes(self) -> Vec<u32> {
         let mut codes = vec![self.0];
         if self.is_chord() && self.0 & 0xC0 != 0 && self.0 & 0x3F != 0 { codes.push(self.0 | FAKE_SPACE); }
+        if self.is_typed() { codes.push(self.0 | CHAR_FLAG); }
         codes
     }
 }
