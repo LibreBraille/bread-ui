@@ -163,16 +163,18 @@ picker.
 
 ## Building
 
-As for bread-app: `rustup target add armv7-unknown-linux-gnueabihf`, Zig on `PATH`,
-`cargo install --locked cargo-zigbuild`, then
+With bread-app's `cargo bread package`, which builds an app for the reader and packages it with
+its menu row (see bread-app's README):
 
 ```sh
-cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.26 --example tasks
+cargo bread package --example tasks
 ```
 
-bread-app and bread-sys are private LibreBraille repositories fetched over SSH. An app also needs
-the run path `/opt/lib/bread-app-runtime` and an install script that registers it with the
-firmware (see bread-sys's README).
+It builds std again on nightly for the readers' FPU, which has no NEON and no d16-d31 (Rust's
+prebuilt std uses them, and they stop a program with SIGILL there), and refuses a program that
+still uses them. To build without packaging, see bread-sys's README.
+
+bread-app and bread-sys are private LibreBraille repositories fetched over SSH.
 
 ## Testing
 
