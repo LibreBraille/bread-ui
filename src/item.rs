@@ -131,8 +131,9 @@ pub struct Surface {
     pub flags: SurfaceFlags,
 }
 
-/// A sound the firmware plays, with a toast ([`Ctx::toast`]) or alone ([`Ctx::sound`]), as its
-/// own messages do. The NLS eReader's firmware plays none.
+/// A sound the firmware plays, with a toast ([`Ctx::toast`]), a system dialog, or alone
+/// ([`Ctx::sound`]), as its own messages do. The NLS eReader's firmware plays none of its tones,
+/// but its notification centre does play [`Feedback::Alert`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Feedback {
     #[default]
@@ -145,11 +146,22 @@ pub enum Feedback {
     Boundary,
     /// The firmware's default tone.
     Default,
+    /// The notification centre's alert, for a toast or system dialog that must be noticed (a
+    /// reminder): a long beep and a long vibration on the NLS eReader 3.1, from the centre's own
+    /// buzzer and vibrator, so it sounds there too. FeedbackType 16. 2.6 has the same code; its
+    /// models aren't tested. Alone ([`Ctx::sound`]) it plays nothing.
+    Alert,
+    /// Any FeedbackType by its number, such as 3 (read as the centre's vibration and short beep;
+    /// not tried on a reader).
+    Code(i32),
 }
 impl Feedback {
     /// The firmware's FeedbackType.
     pub fn code(self) -> i32 {
-        match self { Feedback::None => 0, Feedback::Error => 6, Feedback::InvalidKey => 8, Feedback::Boundary => 21, Feedback::Default => 22 }
+        match self {
+            Feedback::None => 0, Feedback::Error => 6, Feedback::InvalidKey => 8, Feedback::Boundary => 21, Feedback::Default => 22,
+            Feedback::Alert => 16, Feedback::Code(code) => code,
+        }
     }
 }
 

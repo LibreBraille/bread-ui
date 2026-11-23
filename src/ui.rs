@@ -36,7 +36,12 @@ pub trait Screen<A> {
     fn loaded(&self, _app: &A) -> bool { true }
     /// The screen's own menu tree for the menu key, in place of the row in hand's actions and
     /// the screen's: submenus open their own level and Exit goes up one, as [`Ctx::menu`].
-    fn menu(&self, _app: &A) -> Option<Vec<MenuItem<A>>> { None }
+    /// `in_hand` is the row in hand's key.
+    fn menu(&self, _app: &A, _in_hand: Option<&str>) -> Option<Vec<MenuItem<A>>> { None }
+    /// The row in hand changed, to the row with `key` (`None`: the list is empty): the person
+    /// moved, type-ahead found a row, or a rebuild moved it. A move the app made itself with
+    /// [`Ctx::land`] isn't reported.
+    fn moved(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _key: Option<&str>) {}
     /// The app came to the foreground (true) or left it. Every screen is told, bottom first.
     fn foreground(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _foreground: bool) {}
     /// How long a list waits for the next letter typed to find a row: typing "bl" goes to the
@@ -58,6 +63,7 @@ type Items<A> = Box<dyn Fn(&A) -> Vec<Item<A>>>;
 type Hook<A, T> = Box<dyn FnMut(&mut A, &mut Ctx<A>, T)>;
 type Test<A> = Box<dyn Fn(&A) -> bool>;
 type OnKey<A> = Box<dyn FnMut(&mut A, &mut Ctx<A>, Key) -> bool>;
+type OnMove<A> = Box<dyn FnMut(&mut A, &mut Ctx<A>, Option<&str>)>;
 pub struct ListScreen<A> {
     items: Items<A>,
     empty: String,
@@ -66,6 +72,7 @@ pub struct ListScreen<A> {
     on_top: Option<Hook<A, ()>>,
     foreground: Option<Hook<A, bool>>,
     on_key: Option<OnKey<A>>,
+    on_move: Option<OnMove<A>>,
     type_ahead: Option<Duration>,
     fold_keys: Option<(Key, Key)>,
 }
@@ -73,7 +80,7 @@ impl<A> ListScreen<A> {
     /// `items` is read again whenever the screen is; `empty` is read when it gives none.
     pub fn new(empty: impl Into<String>, items: impl Fn(&A) -> Vec<Item<A>> + 'static) -> Self {
         ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None, on_key: None,
-                     type_ahead: Some(TYPE_AHEAD), fold_keys: None }
+                     on_move: None, type_ahead: Some(TYPE_AHEAD), fold_keys: None }
     }
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
@@ -94,6 +101,8 @@ impl<A> ListScreen<A> {
     /// The keys the firmware leaves unhandled ([`Screen::other_keys`]): `run` says whether it used
     /// the key.
     pub fn on_key(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, Key) -> bool + 'static) -> Self { self.on_key = Some(Box::new(run)); self }
+    /// Run when the row in hand changes ([`Screen::moved`]).
+    pub fn on_move(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, Option<&str>) + 'static) -> Self { self.on_move = Some(Box::new(run)); self }
     /// Whether its rows have arrived ([`Screen::loaded`]).
     pub fn loaded(mut self, loaded: impl Fn(&A) -> bool + 'static) -> Self { self.loaded = Some(Box::new(loaded)); self }
     /// Run when it comes to the top ([`Screen::on_top`]).
@@ -114,6 +123,7 @@ impl<A> Screen<A> for ListScreen<A> {
     fn type_ahead(&self, _app: &A) -> Option<Duration> { self.type_ahead }
     fn fold_keys(&self, _app: &A) -> Option<(Key, Key)> { self.fold_keys }
     fn key(&mut self, app: &mut A, ui: &mut Ctx<A>, key: Key) -> bool { self.on_key.as_mut().is_some_and(|run| run(app, ui, key)) }
+    fn moved(&mut self, app: &mut A, ui: &mut Ctx<A>, key: Option<&str>) { if let Some(run) = &mut self.on_move { run(app, ui, key); } }
 }
 
 /// A screen on the stack, as [`Ctx::push`] returns it.
@@ -482,10 +492,9 @@ impl<A: 'static> Ui<A> {
         match event {
             Event::Activated { screen, id } => self.activated(native, app, &mut ctx, screen, id)?,
             Event::Focused { screen, id, .. } => {
-                if let Some(entry) = self.stack.iter_mut().find(|e| e.native == screen) {
-                    if let Some(row) = entry.shown.as_ref().and_then(|rows| rows.iter().find(|r| r.id == id)) {
-                        entry.in_hand = Some(row.key.clone()).filter(|k| k != EMPTY_KEY);
-                    }
+                if let Some(i) = self.stack.iter().position(|e| e.native == screen) {
+                    let row = self.stack[i].shown.as_ref().and_then(|rows| rows.iter().find(|r| r.id == id));
+                    if let Some(key) = row.map(|row| Some(row.key.clone()).filter(|k| k != EMPTY_KEY)) { self.hand(app, &mut ctx, i, key); }
                 }
             }
             Event::Back { screen } => {
@@ -558,7 +567,7 @@ impl<A: 'static> Ui<A> {
     /// The menu key: the row in hand's actions, then the screen's.
     fn menu_key(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId) -> Result<()> {
         let Some(entry) = self.stack.iter().find(|e| e.native == screen) else { return Ok(()) };
-        if let Some(tree) = entry.screen.menu(app) {
+        if let Some(tree) = entry.screen.menu(app, entry.in_hand.as_deref()) {
             if !tree.is_empty() { self.show_menu(native, ctx, vec![(tree, 0)], None)?; }
             return Ok(());
         }
@@ -597,23 +606,35 @@ impl<A: 'static> Ui<A> {
         ctx.this = Some(entry.key);
         if let Some(action) = action { (action.run)(app, ctx); }
         else if let Some((fold, show)) = fold { fold(app, ctx, show); }
-        else if !(key.is_typed() && wait.is_some() && self.find_typed(native, i, at, key, wait.unwrap_or_default())?)
-            && !self.stack[i].screen.key(app, ctx, key) {
+        else if !(key.is_typed() && wait.is_some() && match self.find_typed(native, i, at, key, wait.unwrap_or_default())? {
+                Some(found) => { self.hand(app, ctx, i, Some(found)); true }
+                None => false,
+            }) && !self.stack[i].screen.key(app, ctx, key) {
             native.feedback(Feedback::InvalidKey.code())?;
         }
         ctx.this = None;
         Ok(())
     }
 
+    /// Puts the row with KEY in hand on screen I, telling the screen when that's a change.
+    fn hand(&mut self, app: &mut A, ctx: &mut Ctx<A>, i: usize, key: Option<String>) {
+        let entry = &mut self.stack[i];
+        if entry.in_hand == key { return; }
+        entry.in_hand = key.clone();
+        let this = ctx.this.replace(entry.key);
+        entry.screen.moved(app, ctx, key.as_deref());
+        ctx.this = this;
+    }
+
     /// Type-ahead: the letters typed within `wait` of each other, each cell read with the computer
-    /// braille table (a letter, never a contraction: z is "z", not "as"), put the row in hand on the next row starting with them (from the row in hand,
-    /// AT); one letter again and again goes through the rows starting with it. False, and the
-    /// letter forgotten, when no row starts so.
-    fn find_typed(&mut self, native: &mut dyn Native, i: usize, at: Option<usize>, key: Key, wait: Duration) -> Result<bool> {
-        let Some(dots) = key.dots() else { return Ok(false) };
+    /// braille table (a letter, never a contraction: z is "z", not "as"), find the next row starting with them (from the row in hand, AT), moving
+    /// the cursor there; one letter again and again goes through the rows starting with it. The row's key, or
+    /// `None`, and the letter forgotten, when no row starts so.
+    fn find_typed(&mut self, native: &mut dyn Native, i: usize, at: Option<usize>, key: Key, wait: Duration) -> Result<Option<String>> {
+        let Some(dots) = key.dots() else { return Ok(None) };
         let letter = native.backtranslate(dots).to_lowercase();
         let entry = &mut self.stack[i];
-        if letter.trim().is_empty() || entry.items.is_empty() { return Ok(false); }
+        if letter.trim().is_empty() || entry.items.is_empty() { return Ok(None); }
         let now = Instant::now();
         if entry.typed_at.is_none_or(|then| now.duration_since(then) > wait) { entry.typed.clear(); }
         entry.typed_at = Some(now);
@@ -629,11 +650,10 @@ impl<A: 'static> Ui<A> {
         };
         let Some(row) = found else {
             entry.typed.truncate(typed.len() - letter.len());
-            return Ok(false);
+            return Ok(None);
         };
         if Some(row) != at { native.cursor(entry.native, row)?; }
-        entry.in_hand = Some(entry.items[row].key.clone());
-        Ok(true)
+        Ok(Some(entry.items[row].key.clone()))
     }
 
     fn answered(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId, _id: u32, value: i32) -> Result<()> {

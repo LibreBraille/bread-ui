@@ -35,7 +35,11 @@ An app is a stack of **screens** over its own state `A`:
 - **Other threads** reach the screens: `spawn` runs work on a thread and its callback on the app's
   thread; a `Sender` sends anything else back (progress, say). Either wakes the loop at once. A
   screen that is not `loaded` yet reads "loading" rather than that it is empty.
-- **A screen may have its own menu tree** (`Screen::menu`) for the menu key, with submenus.
+- **A screen may have its own menu tree** (`Screen::menu`, given the row in hand's key) for the
+  menu key, with submenus.
+- **A screen hears the row in hand move** (`Screen::moved`, or `ListScreen::on_move`): when the
+  person moves, type-ahead finds a row, or a rebuild moves it, but not when the app's own `land`
+  put it there.
 - **Every screen is told** when the app comes to the foreground or leaves it.
 - **`pick`** opens the file picker (`Picker::file`, `folder` or `save`), described below.
 - **The menu key** offers the row in hand's actions, then the screen's.
@@ -83,7 +87,9 @@ ui.system_question(Notice::new("Clear the done tasks?").answers("clear", "later"
   first, false for the second, `None` if the centre refused it. `details(title, text)` adds a row
   named `title` that opens `text` to read.
 - `Notice` also takes a sound, `log` and `flush` (drops the app's dialogs and toasts still
-  waiting). A system message or question goes ahead of toasts still waiting, as the firmware's
+  waiting). For a reminder, `Feedback::Alert` is the centre's long beep and long vibration
+  (FeedbackType 16), which the NLS eReader plays from the centre's own buzzer and vibrator although
+  its firmware plays no tones; `Feedback::Code(n)` is any other FeedbackType. A system message or question goes ahead of toasts still waiting, as the firmware's
   apps' do. Each call returns a key; `close_system` closes the
   dialog if it is showing (a question then answers false).
 

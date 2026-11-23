@@ -499,7 +499,7 @@ struct Slow;
 impl Screen<State> for Slow {
     fn view(&mut self, s: &State) -> View<State> { View::List { items: s.rows.iter().map(|(k, l)| Item::new(k.as_str(), l.as_str())).collect(), empty: "none".into() } }
     fn loaded(&self, s: &State) -> bool { s.standing }
-    fn menu(&self, _: &State) -> Option<Vec<MenuItem<State>>> {
+    fn menu(&self, _: &State, _: Option<&str>) -> Option<Vec<MenuItem<State>>> {
         Some(vec![MenuItem::submenu("file", vec![MenuItem::new("save", |s: &mut State, _| s.log.push("save".into()))])])
     }
 }
@@ -733,4 +733,43 @@ fn other_threads_reach_the_screens_through_a_sender_and_spawn() {
     ui.receive(&mut f, &mut s).unwrap();
     assert_eq!(s.log, ["got 42"]);
     assert_eq!(f.take(), ["say done", "rows 0 from a thread"]);
+}
+
+/// A list that logs each move of the row in hand, and its menu's row.
+struct Moving;
+impl Screen<State> for Moving {
+    fn view(&mut self, s: &State) -> View<State> { View::List { items: s.rows.iter().map(|(k, l)| Item::new(k.as_str(), l.as_str())).collect(), empty: "none".into() } }
+    fn moved(&mut self, s: &mut State, _: &mut Ctx<State>, key: Option<&str>) { s.log.push(format!("moved {key:?}")); }
+    fn menu(&self, _: &State, in_hand: Option<&str>) -> Option<Vec<MenuItem<State>>> {
+        let name = format!("on {}", in_hand.unwrap_or("nothing"));
+        Some(vec![MenuItem::new(name.as_str(), |_: &mut State, _| {})])
+    }
+}
+
+#[test]
+fn a_screen_hears_the_row_in_hand_move_but_not_its_own_land() {
+    let (mut s, mut f) = (State { rows: rows(&[("a", "apple"), ("b", "banana"), ("c", "cherry")]), ..Default::default() }, Fake::default());
+    let mut ui = started(&mut s, &mut f, Moving);
+    f.take();
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 2, index: Some(1) }).unwrap();
+    assert_eq!(s.log, ["moved Some(\"a\")", "moved Some(\"b\")"], "once per change");
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| ui.land("c"))).unwrap();
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 3, index: Some(2) }).unwrap();   // the firmware follows
+    assert_eq!(s.log.len(), 2, "not the app's own land: {:?}", s.log);
+    ui.event(&mut f, &mut s, Event::Key { screen: ROOT, id: 3, code: Key::typed('a').code() }).unwrap();
+    assert_eq!(s.log[2], "moved Some(\"a\")", "type-ahead");
+    f.take();
+    ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    assert!(f.take().iter().any(|c| c.starts_with("askchoice ") && c.contains("on a")), "the menu knows the row in hand");
+    s.rows.clear();
+    ui.refresh(&mut f, &mut s).unwrap();
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 4, index: Some(0) }).unwrap();   // the empty row
+    assert_eq!(s.log.last().map(String::as_str), Some("moved None"), "emptied");
+}
+
+#[test]
+fn feedback_codes() {
+    assert_eq!((Feedback::Alert.code(), Feedback::Code(3).code(), Feedback::Default.code()), (16, 3, 22));
 }
