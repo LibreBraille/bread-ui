@@ -11,6 +11,7 @@ struct Fake {
     texts: HashMap<u32, String>,
     choices: HashMap<u32, usize>,
     value_text: String,
+    foreground: bool,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -37,6 +38,11 @@ impl Native for Fake {
     fn set_choice(&mut self, s: ScreenId, _id: u32, i: usize) -> Result<()> { self.log(format!("setchoice {} {i}", s.0)) }
     fn choice(&self, _s: ScreenId, id: u32) -> Result<usize> { Ok(self.choices.get(&id).copied().unwrap_or(0)) }
     fn add_status(&mut self, s: ScreenId, _id: u32, t: &str) -> Result<()> { self.log(format!("status {} {t}", s.0)) }
+    fn set_status(&mut self, s: ScreenId, _id: u32, t: &str, a: bool) -> Result<()> { self.log(format!("setstatus {} {t} {a}", s.0)) }
+    fn add_progress(&mut self, s: ScreenId, _id: u32, l: &str, step: bool) -> Result<()> { self.log(format!("progressrow {} {l} {step}", s.0)) }
+    fn update_progress(&mut self, s: ScreenId, _id: u32, d: u32, t: u32, step: Option<&str>) -> Result<()> {
+        self.log(format!("updateprogress {} {d}/{t} {step:?}", s.0))
+    }
     fn push(&mut self, s: ScreenId) -> Result<()> { self.log(format!("push {}", s.0)) }
     fn push_surface(&mut self, s: ScreenId, f: SurfaceFlags) -> Result<()> { self.log(format!("surface {} back={}", s.0, f.can_back)) }
     fn pop(&mut self, s: ScreenId) -> Result<()> { self.log(format!("pop {}", s.0)) }
@@ -58,6 +64,9 @@ impl Native for Fake {
     fn progress(&mut self, s: ScreenId, d: u32, t: u32) -> Result<()> { self.log(format!("progress {} {d}/{t}", s.0)) }
     fn speak(&mut self, t: &str) -> Result<bool> { self.log(format!("say {t}")).map(|_| true) }
     fn home(&mut self) -> Result<()> { self.log("home".into()) }
+    fn toast(&mut self, t: &str, f: i32) -> Result<()> { self.log(format!("toast {t} {f}")) }
+    fn focus(&mut self, a: i32) -> Result<bool> { self.log(format!("focus {a}")).map(|_| true) }
+    fn foreground(&self) -> bool { self.foreground }
     fn translate(&mut self, id: &str) -> String { if id == "Mess_Folder" { "folder".into() } else { id.into() } }
 }
 
@@ -120,7 +129,7 @@ fn an_empty_list_reads_its_empty_row_and_then_its_rows() {
     assert_eq!(f.take(), ["canback 0 true", "rows 0 nothing"]);
     s.rows = rows(&[("a", "A")]);
     ui.refresh(&mut f, &mut s).unwrap();
-    assert_eq!(f.take(), ["remove 0 0", "insert 0 0 A"]);
+    assert_eq!(f.take(), ["rows 0 A"], "no row stays: rebuilt, so the cursor starts at the top");
 }
 
 #[test]
@@ -427,4 +436,142 @@ fn a_folder_that_goes_away_closes_like_removed_media() {
 fn ignored_names_follow_the_firmware() {
     assert!(ignored(".config") && ignored("~$draft.docx"));
     assert!(!ignored("notes.txt") && !ignored("a.b~"));
+}
+
+#[test]
+fn status_and_progress_rows_are_built_then_updated_in_place() {
+    let screen = ListScreen::new("", |s: &State| vec![
+        Item::new("s", "battery").detail(s.field.as_str()).status(true),
+        Item::new("p", "download").progress(s.log.len() as u32, 4).step(format!("file {}", s.log.len())),
+    ]);
+    let (mut s, mut f) = (State { field: "full".into(), ..Default::default() }, Fake::default());
+    let mut ui = started(&mut s, &mut f, screen);
+    assert_eq!(f.take(), ["canback 0 true", "rows 0 ", "status 0 battery, full", "progressrow 0 download true",
+        "updateprogress 0 0/4 Some(\"file 0\")"]);
+    s.field = "low".into();
+    s.log.push("x".into());
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert_eq!(f.take(), ["setstatus 0 battery, low true", "updateprogress 0 1/4 Some(\"file 1\")"], "no rebuild");
+}
+
+#[test]
+fn a_folding_row_toggles_on_enter_and_offers_show_or_hide() {
+    let screen = ListScreen::new("", |s: &State| {
+        let mut rows = vec![Item::new("f", "fruit").fold(s.check, |s: &mut State, _, open| s.check = open)];
+        if s.check { rows.push(Item::new("a", "apple")); }
+        rows
+    });
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, screen);
+    f.take();
+    ui.event(&mut f, &mut s, Event::Activated { screen: ROOT, id: 1 }).unwrap();
+    assert!(s.check);
+    assert_eq!(f.take(), ["insert 0 1 apple"]);
+    ui.event(&mut f, &mut s, Event::Focused { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    let calls = f.take();
+    let menu = id_of(&calls, "askchoice ");
+    assert_eq!(calls, [format!("askchoice {menu} Mess_Hide 0")]);
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(menu), id: 1, value: 0 }).unwrap();
+    assert!(!s.check);
+    assert_eq!(f.take(), ["remove 0 1"]);
+}
+
+struct Slow;
+impl Screen<State> for Slow {
+    fn view(&mut self, s: &State) -> View<State> { View::List { items: s.rows.iter().map(|(k, l)| Item::new(k.as_str(), l.as_str())).collect(), empty: "none".into() } }
+    fn loaded(&self, s: &State) -> bool { s.standing }
+    fn menu(&self, _: &State) -> Option<Vec<MenuItem<State>>> {
+        Some(vec![MenuItem::submenu("file", vec![MenuItem::new("save", |s: &mut State, _| s.log.push("save".into()))])])
+    }
+}
+
+#[test]
+fn a_list_reads_loading_until_it_is_loaded_and_a_screen_menu_replaces_actions() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, Slow);
+    assert_eq!(f.take(), ["canback 0 true", "rows 0 Mess_Loading"], "not that it is empty");
+    s.standing = true;
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert_eq!(f.take(), ["label 0 0 none"], "the loading row becomes the empty one");
+    ui.event(&mut f, &mut s, Event::Menu { screen: ROOT, id: 1, index: Some(0) }).unwrap();
+    let first = id_of(&f.take(), "askchoice ");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(first), id: 1, value: 0 }).unwrap();
+    let second = id_of(&f.take(), "askchoice ");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(second), id: 1, value: 0 }).unwrap();
+    assert_eq!(s.log, ["save"]);
+}
+
+struct Named(&'static str);
+impl Screen<State> for Named {
+    fn view(&mut self, _: &State) -> View<State> { View::List { items: vec![Item::new("x", self.0)], empty: String::new() } }
+    fn closed(&mut self, s: &mut State, _: &mut Ctx<State>) { s.log.push(format!("closed {}", self.0)); }
+    fn foreground(&mut self, s: &mut State, _: &mut Ctx<State>, on: bool) { s.log.push(format!("{} {on}", self.0)); }
+}
+
+#[test]
+fn insert_goes_under_the_top_and_replace_swaps_a_screen_in_place() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, Named("base"));
+    let keys = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let k = keys.clone();
+    ui.timer(&mut f, &mut s, Box::new(move |_: &mut State, ui: &mut Ctx<State>| {
+        k.borrow_mut().push(ui.push(Named("a")));
+        k.borrow_mut().push(ui.push(Named("b")));
+    })).unwrap();
+    let calls = f.take();
+    let b: u32 = calls.iter().filter_map(|c| c.strip_prefix("push ")).next_back().unwrap().parse().unwrap();
+    let (a_key, b_key) = (keys.borrow()[0], keys.borrow()[1]);
+    // Under b, over a: b comes off the reader and goes back over the new screen.
+    let k = keys.clone();
+    ui.timer(&mut f, &mut s, Box::new(move |_: &mut State, ui: &mut Ctx<State>| { k.borrow_mut().push(ui.insert(Named("m"), a_key)); })).unwrap();
+    let m_key = keys.borrow()[2];
+    let calls = f.take();
+    let (m, b2) = (b + 1, b + 2);
+    assert_eq!(calls, [format!("pop {b}"), format!("push {m}"), format!("push {b2}"), format!("rows {b2} b")]);
+    assert!(s.log.is_empty(), "nothing closed: {:?}", s.log);
+    // Exit from b goes to m now.
+    ui.event(&mut f, &mut s, Event::Back { screen: ScreenId(b2) }).unwrap();
+    assert_eq!(f.take(), [format!("pop {b2}"), format!("rows {m} m")]);
+    assert_eq!(s.log, ["closed b"]);
+    // Replace m (on top) with n: m is closed, n shows where it was, over a.
+    ui.timer(&mut f, &mut s, Box::new(move |_: &mut State, ui: &mut Ctx<State>| { ui.replace(m_key, Named("n")); })).unwrap();
+    let n = b2 + 1;
+    assert_eq!(f.take(), [format!("pop {m}"), format!("push {n}"), format!("rows {n} n")]);
+    assert_eq!(s.log, ["closed b", "closed m"]);
+    let _ = b_key;
+    // Replacing the bottom screen keeps the root.
+    let base = ScreenKey::first();                // the bottom screen: the first pushed
+    ui.timer(&mut f, &mut s, Box::new(move |_: &mut State, ui: &mut Ctx<State>| { ui.replace(base, Named("root2")); })).unwrap();
+    assert!(s.log.contains(&"closed base".to_string()));
+}
+
+#[test]
+fn toasts_focus_and_the_foreground_reach_the_reader_and_every_screen() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, Named("base"));
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| { ui.push(Named("top")); ui.toast("hi", Feedback::Completed); ui.focus(1004); })).unwrap();
+    let calls = f.take();
+    assert!(calls.contains(&"toast hi 19".to_string()) && calls.contains(&"focus 1004".to_string()), "{calls:?}");
+    f.foreground = true;
+    ui.input(&mut f, &mut s, Input::State).unwrap();
+    assert_eq!(s.log, ["base true", "top true"], "bottom first");
+    ui.input(&mut f, &mut s, Input::State).unwrap();
+    assert_eq!(s.log.len(), 2, "told only on a change");
+}
+
+#[test]
+fn other_threads_reach_the_screens_through_a_sender_and_spawn() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, rows_screen());
+    f.take();
+    let sender = ui.sender();
+    std::thread::spawn(move || sender.send(|s: &mut State, _| s.rows = rows(&[("a", "from a thread")]))).join().unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
+        ui.spawn(|| 6 * 7, |s: &mut State, ui, n: i32| { s.log.push(format!("got {n}")); ui.say("done"); });
+    })).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    ui.receive(&mut f, &mut s).unwrap();
+    assert_eq!(s.log, ["got 42"]);
+    assert_eq!(f.take(), ["say done", "rows 0 from a thread"]);
 }

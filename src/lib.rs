@@ -30,11 +30,11 @@ mod picker;
 mod run;
 mod ui;
 
-pub use item::{Action, Field, FormValues, Item, Kind, MenuItem, Run, Surface, View, With};
+pub use item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Run, Surface, View, With};
 pub use native::Native;
 pub use picker::{ignored, Pick, Picker, Root, INTERNAL};
 pub use run::run;
-pub use ui::{Ctx, ListScreen, Once, Screen, ScreenKey, Timer, Ui, Wait};
+pub use ui::{Ctx, ListScreen, Once, Screen, ScreenKey, Sender, Timer, Ui, Wait};
 
 #[cfg(test)]
 mod tests;

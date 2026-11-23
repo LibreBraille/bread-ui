@@ -7,7 +7,8 @@ style of the Orbit and BrailleSense SDKs' `ui` layers.
 An app is a stack of **screens** over its own state `A`:
 
 - **A screen says what it shows** (`View`): a list of `Item`s, or a surface it draws itself.
-  - Items are action rows, check boxes, inline text fields, choices, or rows to read.
+  - Items are action rows, check boxes, inline text fields, choices, rows to read, status rows,
+    progress rows, and rows that fold (Enter shows or hides the rows under them).
   - Each has a key that keeps the row in hand across changes.
   - Each can have actions for the menu key.
 - **After everything that happens**, meaning an event, a key or a timer, the top screen's view is
@@ -19,11 +20,18 @@ An app is a stack of **screens** over its own state `A`:
 
   A field the app didn't change is never set, so typing in progress is never overwritten.
 - **Callbacks act through `Ctx`:**
-  - `push`, `close`, `land` (the row in hand), `say`;
+  - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand), `say`;
+  - `toast` (the firmware's notification, with a sound, also from the background), `focus`
+    (another app's activity), and `foreground` (whether the app is in it);
   - the firmware's dialogs: `confirm`, `choose`, `ask_line` (or its editor), `form` (read back as
     `FormValues`), `menu` with submenus (Exit goes up a level), `document`, `message`, and `wait`
     with progress;
   - timers with `after`, and `home` and `quit`.
+- **Other threads** reach the screens: `spawn` runs work on a thread and its callback on the app's
+  thread; a `Sender` sends anything else back (progress, say). Either wakes the loop at once. A
+  screen that is not `loaded` yet reads "loading" rather than that it is empty.
+- **A screen may have its own menu tree** (`Screen::menu`) for the menu key, with submenus.
+- **Every screen is told** when the app comes to the foreground or leaves it.
 - **`pick`** opens the file picker (`Picker::file`, `folder` or `save`), described below.
 - **The menu key** offers the row in hand's actions, then the screen's.
 - **The bottom screen** is the root list: Exit on it goes to the device's home screen and the app
@@ -39,6 +47,21 @@ let screen = ListScreen::new("no notes", |n: &Notes| {
 }));
 bread_ui::run(app, Notes { notes: Vec::new() }, screen)
 ```
+
+### What the firmware does not have
+
+Some things the Orbit and BrailleSense SDKs do have no place here:
+- **Access letters and Space-with-letter hot keys:**
+  - the firmware's rows carry no access key, and its lists find rows by first letter themselves;
+  - widget screens report activation, focus, the menu key and Exit, but no other keys.
+- **A spoken screen title:** the firmware shows and speaks rows, never a container's title.
+- **A dialog's default answer, a choice's title, a line's hint:** a question starts on its text
+  (so it is read), and the choice and line dialogs have nowhere for a title or hint.
+- **The firmware's own words for a folded row:** there are none, so a folding row says its state
+  in its detail where the rows under it do not.
+
+An error tone (`Displayer::playFeedback`) and speech queued after what is being said
+(`speakPhrase`'s flags) are in the firmware but not yet in the runtime.
 
 ### The file picker
 

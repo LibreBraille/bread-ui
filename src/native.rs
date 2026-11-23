@@ -21,6 +21,9 @@ pub trait Native {
     fn set_choice(&mut self, screen: ScreenId, id: u32, index: usize) -> Result<()>;
     fn choice(&self, screen: ScreenId, id: u32) -> Result<usize>;
     fn add_status(&mut self, screen: ScreenId, id: u32, text: &str) -> Result<()>;
+    fn set_status(&mut self, screen: ScreenId, id: u32, text: &str, announce: bool) -> Result<()>;
+    fn add_progress(&mut self, screen: ScreenId, id: u32, label: &str, step: bool) -> Result<()>;
+    fn update_progress(&mut self, screen: ScreenId, id: u32, done: u32, total: u32, step: Option<&str>) -> Result<()>;
     fn push(&mut self, screen: ScreenId) -> Result<()>;
     fn push_surface(&mut self, screen: ScreenId, flags: SurfaceFlags) -> Result<()>;
     fn pop(&mut self, screen: ScreenId) -> Result<()>;
@@ -38,6 +41,11 @@ pub trait Native {
     fn set_wait(&mut self, screen: ScreenId, message: &str) -> Result<()>;
     fn progress(&mut self, screen: ScreenId, done: u32, total: u32) -> Result<()>;
     fn speak(&mut self, text: &str) -> Result<bool>;
+    fn toast(&mut self, text: &str, feedback: i32) -> Result<()>;
+    /// Move focus to another menu activity (another app).
+    fn focus(&mut self, activity: i32) -> Result<bool>;
+    /// Whether the app is in the foreground.
+    fn foreground(&self) -> bool;
     fn home(&mut self) -> Result<()>;
     /// A firmware message id in the device's language, or `id` itself when there is none.
     fn translate(&mut self, id: &str) -> String;
@@ -61,6 +69,13 @@ impl Native for App {
     fn set_choice(&mut self, screen: ScreenId, id: u32, index: usize) -> Result<()> { App::set_choice(self, screen, id, index) }
     fn choice(&self, screen: ScreenId, id: u32) -> Result<usize> { App::choice(self, screen, id) }
     fn add_status(&mut self, screen: ScreenId, id: u32, text: &str) -> Result<()> { App::add_status(self, screen, id, text, false) }
+    fn set_status(&mut self, screen: ScreenId, id: u32, text: &str, announce: bool) -> Result<()> { App::set_status(self, screen, id, text, announce) }
+    fn add_progress(&mut self, screen: ScreenId, id: u32, label: &str, step: bool) -> Result<()> {
+        App::add_progress(self, screen, id, label, WaitFlags { percent: true, step })
+    }
+    fn update_progress(&mut self, screen: ScreenId, id: u32, done: u32, total: u32, step: Option<&str>) -> Result<()> {
+        App::update_progress(self, screen, id, done, total, step)
+    }
     fn push(&mut self, screen: ScreenId) -> Result<()> { App::push(self, screen, true) }
     fn push_surface(&mut self, screen: ScreenId, flags: SurfaceFlags) -> Result<()> { App::push_surface(self, screen, flags) }
     fn pop(&mut self, screen: ScreenId) -> Result<()> { App::pop(self, screen) }
@@ -81,6 +96,9 @@ impl Native for App {
     fn set_wait(&mut self, screen: ScreenId, message: &str) -> Result<()> { App::set_wait(self, screen, message) }
     fn progress(&mut self, screen: ScreenId, done: u32, total: u32) -> Result<()> { App::progress(self, screen, done, total) }
     fn speak(&mut self, text: &str) -> Result<bool> { App::speak(self, text) }
+    fn toast(&mut self, text: &str, feedback: i32) -> Result<()> { App::toast(self, text, feedback, false, false) }
+    fn focus(&mut self, activity: i32) -> Result<bool> { App::focus(self, activity) }
+    fn foreground(&self) -> bool { App::state(self).map(|s| s.focused).unwrap_or(false) }
     fn home(&mut self) -> Result<()> { App::home(self) }
     fn translate(&mut self, id: &str) -> String {
         std::ffi::CString::new(id).ok().and_then(|c| App::translate(self, &c, false).ok()).unwrap_or_else(|| id.to_string())

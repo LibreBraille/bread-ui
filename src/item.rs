@@ -30,6 +30,14 @@ pub enum Kind<A> {
     Field { value: String, flags: TextFlags, commit: With<A, String> },
     /// A choice row: the firmware's own list of options; the app is told the chosen index.
     Choice { options: Vec<String>, selected: usize, chosen: With<A, usize> },
+    /// A status row: its text, kept up to date in place; `announce` speaks a change while it is
+    /// in hand.
+    Status { announce: bool },
+    /// A progress row: the text, then how far along (`done` of `total`) and what step it is on.
+    Progress { done: u32, total: u32, step: Option<String> },
+    /// A row whose rows under it show or not: Enter (or show and hide on the menu key) tells the
+    /// app the new state, and the app gives the rows under it or not.
+    Fold { expanded: bool, fold: With<A, bool> },
 }
 
 /// One row of a list screen, read again whenever the screen is.
@@ -66,6 +74,21 @@ impl<A> Item<A> {
     pub fn choice(mut self, options: Vec<String>, selected: usize, chosen: impl Fn(&mut A, &mut Ctx<A>, usize) + 'static) -> Self {
         self.kind = Kind::Choice { options, selected, chosen: Rc::new(chosen) }; self
     }
+    /// A status row: the text (and detail) as it is now; with `announce`, a change is spoken
+    /// while it is in hand.
+    pub fn status(mut self, announce: bool) -> Self { self.kind = Kind::Status { announce }; self }
+    /// A progress row, `done` of `total`, its text the label.
+    pub fn progress(mut self, done: u32, total: u32) -> Self { self.kind = Kind::Progress { done, total, step: None }; self }
+    /// What step a progress row is on, said after it.
+    pub fn step(mut self, step: impl Into<String>) -> Self {
+        if let Kind::Progress { step: s, .. } = &mut self.kind { *s = Some(step.into()); }
+        self
+    }
+    /// A row that folds, `expanded` or not; `fold` gets the new state. The firmware has no words
+    /// for the state: say it in [`Item::detail`] if the rows under it do not.
+    pub fn fold(mut self, expanded: bool, fold: impl Fn(&mut A, &mut Ctx<A>, bool) + 'static) -> Self {
+        self.kind = Kind::Fold { expanded, fold: Rc::new(fold) }; self
+    }
     /// An action for the menu key while this row is in hand.
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
@@ -89,6 +112,23 @@ pub struct Surface {
     pub dots: Option<Vec<u8>>,
     /// How the surface takes keys. Exit is always the screen's [`crate::Screen::back`].
     pub flags: SurfaceFlags,
+}
+
+/// A sound the firmware plays with a toast ([`Ctx::toast`]), as its own messages do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Feedback {
+    #[default]
+    None,
+    Error,
+    InvalidKey,
+    Completed,
+    Default,
+}
+impl Feedback {
+    /// The firmware's FeedbackType.
+    pub fn code(self) -> i32 {
+        match self { Feedback::None => 0, Feedback::Error => 6, Feedback::InvalidKey => 8, Feedback::Completed => 19, Feedback::Default => 22 }
+    }
 }
 
 /// What a screen shows.

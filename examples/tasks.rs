@@ -1,13 +1,19 @@
 //! A task list in the reader's own widgets: check boxes, actions on the menu key (rename, delete),
-//! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync with
-//! a wait screen, about in the document reader, export and import through the file picker). Arguments: app name, activity, service (the
+//! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
+//! thread of its own behind a wait screen, about in the document reader, export and import through
+//! the file picker, a reminder toast). The tasks load on a thread (the list reads "loading" until
+//! they arrive); a summary row folds open to a status row and, while syncing, a progress row; the
+//! app logs coming to the foreground and leaving it. Arguments: app name, activity, service (the
 //! firmware menu passes the activity); `--sdk-abi` and `--probe` check without opening a UI.
 use bread_app::{App, Options, WaitFlags};
-use bread_ui::{run, Ctx, Field, Item, ListScreen, MenuItem, Picker};
+use bread_ui::{run, Ctx, Feedback, Field, Item, ListScreen, MenuItem, Picker};
 use std::time::Duration;
 
 struct Task { id: u32, name: String, done: bool }
-struct Tasks { tasks: Vec<Task>, next: u32, by_name: bool, owner: String }
+struct Tasks {
+    tasks: Vec<Task>, next: u32, by_name: bool, owner: String,
+    loading: bool, loaded: bool, summary: bool, syncing: Option<(u32, u32)>,
+}
 
 fn log(what: impl AsRef<str>) { eprintln!("tasks: {}", what.as_ref()); }
 
@@ -39,7 +45,8 @@ fn main() -> bread_app::Result<()> {
     let arg = |i: usize, default: &str| args.get(i).cloned().unwrap_or_else(|| default.into());
     let app = App::open(&Options { name: arg(1, "com.humanware.app.terminal"), activity: arg(2, "1").parse().unwrap_or(1),
         service: arg(3, "com.humanware.app.terminal"), width: App::cells().or(Some(20)), widgets: true })?;
-    let state = Tasks { tasks: vec![Task { id: 1, name: "water plants".into(), done: false }], next: 1, by_name: false, owner: String::new() };
+    let state = Tasks { tasks: Vec::new(), next: 0, by_name: false, owner: String::new(),
+        loading: false, loaded: false, summary: false, syncing: None };
 
     let screen = ListScreen::new("no tasks", |t: &Tasks| {
         let mut items = vec![Item::new("add", "add task").open(add_task)];
@@ -59,8 +66,25 @@ fn main() -> bread_app::Result<()> {
                     if yes { t.tasks.retain(|x| x.id != id); log("deleted"); ui.say("deleted"); }
                 })));
         }
+        let done = t.tasks.iter().filter(|x| x.done).count();
+        items.push(Item::new("summary", "summary").fold(t.summary, |t: &mut Tasks, _, open| { t.summary = open; log(format!("summary {open}")); }));
+        if t.summary {
+            items.push(Item::new("count", format!("{done} of {} done", t.tasks.len())).status(true));
+            if let Some((step, total)) = t.syncing { items.push(Item::new("sync", "sync").progress(step, total)); }
+        }
         items
     })
+    .loaded(|t: &Tasks| t.loaded)
+    // Load the tasks on a thread (here a pause standing in for reading them), the first time.
+    .on_top(|t: &mut Tasks, ui| if !t.loading {
+        t.loading = true;
+        ui.spawn(|| { std::thread::sleep(Duration::from_millis(300)); vec!["water plants".to_string()] }, |t: &mut Tasks, _, names| {
+            for name in names { t.next += 1; t.tasks.push(Task { id: t.next, name, done: false }); }
+            t.loaded = true;
+            log("loaded");
+        });
+    })
+    .foreground(|_, _, on| log(format!("foreground {on}")))
     .action("add task", add_task)
     .action("clear done", |_, ui| ui.confirm("clear done tasks?", |t: &mut Tasks, _, yes| if yes { t.tasks.retain(|x| !x.done); log("cleared"); }))
     .action("sort", |_, ui| ui.menu(vec![MenuItem::submenu("by", vec![
@@ -73,14 +97,14 @@ fn main() -> bread_app::Result<()> {
         t.owner = v.text("owner").to_string(); t.by_name = v.checked("names");
         log(format!("settings {} {}", t.owner, t.by_name));
     }))
+    // The work runs on a thread of its own and sends its progress back.
     .action("sync", |_, ui| {
         let wait = ui.wait("syncing", WaitFlags { percent: true, step: false }, None);
-        for step in 1..=3u32 {
-            ui.after(Duration::from_millis(400 * step as u64), move |_, ui| {
-                ui.progress(wait, step, 3);
-                if step == 3 { ui.end_wait(wait); ui.say("synced"); log("synced"); }
-            });
-        }
+        let sender = ui.sender();
+        ui.spawn(move || for step in 1..=3u32 {
+            std::thread::sleep(Duration::from_millis(400));
+            sender.send(move |t: &mut Tasks, ui| { t.syncing = Some((step, 3)); ui.progress(wait, step, 3); });
+        }, move |t: &mut Tasks, ui, ()| { t.syncing = None; ui.end_wait(wait); ui.say("synced"); log("synced"); });
     })
     .action("about", |_, ui| ui.document("Tasks is a sample app for bread-ui. Each task is a check box; the menu key renames or deletes the task in hand."))
     .action("export", |_, ui| ui.pick(Picker::save("tasks").extensions(&["txt"]), |t: &mut Tasks, ui, path| {
@@ -103,7 +127,12 @@ fn main() -> bread_app::Result<()> {
         }
         log(format!("imported {count}"));
         ui.say(format!("imported {count}"));
-    }));
+    }))
+    .action("remind", |t: &mut Tasks, ui| {
+        let left = t.tasks.iter().filter(|x| !x.done).count();
+        ui.toast(format!("{left} tasks left"), Feedback::Default);
+        log(format!("reminded {left}"));
+    });
 
     log("ready");
     run(app, state, screen)

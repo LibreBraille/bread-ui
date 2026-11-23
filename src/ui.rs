@@ -1,10 +1,15 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
-use crate::item::{Action, Field, FormValues, Item, Kind, MenuItem, Surface, View};
+use crate::item::{Action, Feedback, Field, FormValues, Item, Kind, MenuItem, Surface, View};
 use crate::native::Native;
 use crate::picker::Picker;
 use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, WaitFlags, ROOT};
-use std::collections::HashMap;
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One screen of the stack: a native list, or a surface the app draws. Screens see the app's
@@ -25,32 +30,59 @@ pub trait Screen<A> {
     fn stands(&self, _app: &A) -> bool { true }
     /// A surface's key (its Exit goes to [`Screen::back`]).
     fn input(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _input: Input) {}
+    /// Whether what a list shows has arrived: until it has, the list reads "loading" (the
+    /// firmware's word) rather than that it is empty.
+    fn loaded(&self, _app: &A) -> bool { true }
+    /// The screen's own menu tree for the menu key, in place of the row in hand's actions and
+    /// the screen's: submenus open their own level and Exit goes up one, as [`Ctx::menu`].
+    fn menu(&self, _app: &A) -> Option<Vec<MenuItem<A>>> { None }
+    /// The app came to the foreground (true) or left it. Every screen is told, bottom first.
+    fn foreground(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _foreground: bool) {}
 }
 
 /// A list screen from a function of the app's state.
 type Items<A> = Box<dyn Fn(&A) -> Vec<Item<A>>>;
+type Hook<A, T> = Box<dyn FnMut(&mut A, &mut Ctx<A>, T)>;
+type Test<A> = Box<dyn Fn(&A) -> bool>;
 pub struct ListScreen<A> {
     items: Items<A>,
     empty: String,
     actions: Vec<Action<A>>,
+    loaded: Option<Test<A>>,
+    on_top: Option<Hook<A, ()>>,
+    foreground: Option<Hook<A, bool>>,
 }
 impl<A> ListScreen<A> {
     /// `items` is read again whenever the screen is; `empty` is read when it gives none.
     pub fn new(empty: impl Into<String>, items: impl Fn(&A) -> Vec<Item<A>> + 'static) -> Self {
-        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new() }
+        ListScreen { items: Box::new(items), empty: empty.into(), actions: Vec::new(), loaded: None, on_top: None, foreground: None }
     }
     pub fn action(mut self, name: impl Into<String>, run: impl Fn(&mut A, &mut Ctx<A>) + 'static) -> Self {
         self.actions.push(Action::new(name, run)); self
     }
+    /// Whether its rows have arrived ([`Screen::loaded`]).
+    pub fn loaded(mut self, loaded: impl Fn(&A) -> bool + 'static) -> Self { self.loaded = Some(Box::new(loaded)); self }
+    /// Run when it comes to the top ([`Screen::on_top`]).
+    pub fn on_top(mut self, run: impl FnMut(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        let mut run = run;
+        self.on_top = Some(Box::new(move |app, ui, ()| run(app, ui))); self
+    }
+    /// Run when the app comes to the foreground or leaves it ([`Screen::foreground`]).
+    pub fn foreground(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, bool) + 'static) -> Self { self.foreground = Some(Box::new(run)); self }
 }
 impl<A> Screen<A> for ListScreen<A> {
     fn view(&mut self, app: &A) -> View<A> { View::List { items: (self.items)(app), empty: self.empty.clone() } }
     fn actions(&self, _app: &A) -> Vec<Action<A>> { self.actions.clone() }
+    fn loaded(&self, app: &A) -> bool { self.loaded.as_ref().is_none_or(|l| l(app)) }
+    fn on_top(&mut self, app: &mut A, ui: &mut Ctx<A>) { if let Some(run) = &mut self.on_top { run(app, ui, ()); } }
+    fn foreground(&mut self, app: &mut A, ui: &mut Ctx<A>, on: bool) { if let Some(run) = &mut self.foreground { run(app, ui, on); } }
 }
 
 /// A screen on the stack, as [`Ctx::push`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScreenKey(u64);
+#[cfg(test)]
+impl ScreenKey { pub(crate) fn first() -> ScreenKey { ScreenKey(1) } }
 /// A wait screen from [`Ctx::wait`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Wait(ScreenId);
@@ -58,8 +90,35 @@ pub struct Wait(ScreenId);
 /// A one-shot answer: a dialog's, or a cancellation's (`T` = `()`).
 pub type Once<A, T> = Box<dyn FnOnce(&mut A, &mut Ctx<A>, T)>;
 
+type Message<A> = Box<dyn FnOnce(&mut A, &mut Ctx<A>) + Send>;
+type Finished<A> = Box<dyn FnOnce(&mut A, &mut Ctx<A>, Box<dyn Any + Send>)>;
+enum Mail<A> { Run(Message<A>), Done(u64, Box<dyn Any + Send>) }
+struct Inbox<A> { mail: Mutex<VecDeque<Mail<A>>>, wake: Mutex<Option<UnixStream>>, next_task: AtomicU64 }
+
+/// Reaches the screens from another thread: what is sent runs on the app's thread, with the
+/// app's state and a [`Ctx`], and the screens are brought in line after it. Sending after the
+/// app has stopped does nothing.
+pub struct Sender<A> { inbox: Arc<Inbox<A>> }
+impl<A> Clone for Sender<A> { fn clone(&self) -> Self { Sender { inbox: self.inbox.clone() } } }
+impl<A> Sender<A> {
+    fn new() -> Self { Sender { inbox: Arc::new(Inbox { mail: Mutex::new(VecDeque::new()), wake: Mutex::new(None), next_task: AtomicU64::new(0) }) } }
+    /// Run `run` on the app's thread.
+    pub fn send(&self, run: impl FnOnce(&mut A, &mut Ctx<A>) + Send + 'static) { self.post(Mail::Run(Box::new(run))); }
+    fn post(&self, mail: Mail<A>) {
+        self.inbox.mail.lock().unwrap_or_else(|e| e.into_inner()).push_back(mail);
+        // A full socket already holds a wake-up: losing this byte loses nothing.
+        if let Some(wake) = self.inbox.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { let _ = (&*wake).write(&[1]); }
+    }
+    fn take(&self) -> VecDeque<Mail<A>> { std::mem::take(&mut *self.inbox.mail.lock().unwrap_or_else(|e| e.into_inner())) }
+}
+
 enum Op<A> {
     Push(ScreenKey, Box<dyn Screen<A>>),
+    Insert(ScreenKey, Box<dyn Screen<A>>, ScreenKey),
+    Replace(ScreenKey, ScreenKey, Box<dyn Screen<A>>),
+    Toast(String, Feedback),
+    Focus(i32),
+    Spawn(u64, Finished<A>),
     Close(Option<ScreenKey>),
     Land(String),
     Say(String),
@@ -85,16 +144,32 @@ pub struct Ctx<A> {
     this: Option<ScreenKey>,
     next_screen: u32,
     next_key: u64,
+    sender: Sender<A>,
+    foreground: bool,
 }
 impl<A> Ctx<A> {
     fn screen_id(&mut self) -> ScreenId { self.next_screen += 1; ScreenId(self.next_screen) }
     /// The screen whose callback this is, if any.
     pub fn this(&self) -> Option<ScreenKey> { self.this }
+    fn key(&mut self) -> ScreenKey { self.next_key += 1; ScreenKey(self.next_key) }
     /// Show `screen` over the top one.
     pub fn push(&mut self, screen: impl Screen<A> + 'static) -> ScreenKey {
-        self.next_key += 1;
-        let key = ScreenKey(self.next_key);
+        let key = self.key();
         self.ops.push(Op::Push(key, Box::new(screen)));
+        key
+    }
+    /// Put `screen` just over `above`, wherever that is: Exit from it goes to `above`. A dialog
+    /// open over the screens it lifts is closed.
+    pub fn insert(&mut self, screen: impl Screen<A> + 'static, above: ScreenKey) -> ScreenKey {
+        let key = self.key();
+        self.ops.push(Op::Insert(key, Box::new(screen), above));
+        key
+    }
+    /// Put `screen` where `old` is, closing `old` (the screens over it stay). The bottom screen
+    /// is replaced in place, by one of the same kind (a list for a list).
+    pub fn replace(&mut self, old: ScreenKey, screen: impl Screen<A> + 'static) -> ScreenKey {
+        let key = self.key();
+        self.ops.push(Op::Replace(old, key, Box::new(screen)));
         key
     }
     /// Close this callback's screen (the top one outside a screen), and every screen over it.
@@ -104,6 +179,27 @@ impl<A> Ctx<A> {
     pub fn land(&mut self, key: impl Into<String>) { self.ops.push(Op::Land(key.into())); }
     /// Speak now, interrupting other speech.
     pub fn say(&mut self, text: impl Into<String>) { self.ops.push(Op::Say(text.into())); }
+    /// A toast from the firmware's notification centre, over whatever is current, also while
+    /// the app is in the background, with a sound.
+    pub fn toast(&mut self, text: impl Into<String>, feedback: Feedback) { self.ops.push(Op::Toast(text.into(), feedback)); }
+    /// Move focus to another menu activity, such as another app.
+    pub fn focus(&mut self, activity: i32) { self.ops.push(Op::Focus(activity)); }
+    /// Whether the app is in the foreground (see [`Screen::foreground`]).
+    pub fn foreground(&self) -> bool { self.foreground }
+    /// A [`Sender`] for other threads.
+    pub fn sender(&self) -> Sender<A> { self.sender.clone() }
+    /// Run `work` on a thread of its own, then `done` with what it gives, on the app's thread.
+    /// Progress on the way goes through a [`Sender`].
+    pub fn spawn<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static,
+                                    done: impl FnOnce(&mut A, &mut Ctx<A>, T) + 'static) where A: 'static {
+        let id = self.sender.inbox.next_task.fetch_add(1, Ordering::Relaxed);
+        self.ops.push(Op::Spawn(id, Box::new(move |app, ui, value| {
+            done(app, ui, *value.downcast::<T>().expect("a task's own result"))
+        })));
+        // Its result is read only after this callback's ops (the Spawn among them) are applied.
+        let sender = self.sender.clone();
+        std::thread::spawn(move || { let value = work(); sender.post(Mail::Done(id, Box::new(value))); });
+    }
     /// A yes/no question: `answered` gets true for yes, false for no or Exit.
     pub fn confirm(&mut self, question: impl Into<String>, answered: impl FnOnce(&mut A, &mut Ctx<A>, bool) + 'static) {
         let id = self.screen_id();
@@ -162,14 +258,25 @@ impl<A> Ctx<A> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Shape { Plain, Check(bool), Field(String), Choice(Vec<String>, usize) }
+enum Shape {
+    Plain,
+    Check(bool),
+    Field(String),
+    Choice(Vec<String>, usize),
+    /// Its text and whether a change is announced (the label is empty).
+    Status(String, bool),
+    /// Whether it has a step line, and where it is.
+    Progress { step_row: bool, done: u32, total: u32, step: Option<String> },
+}
 #[derive(Clone, Debug, PartialEq)]
 struct Shown { key: String, id: u32, label: String, shape: Shape }
 impl Shown {
     fn widget(&self) -> bool { self.shape != Shape::Plain }
     fn same_widget(&self, other: &Shown) -> bool {
         match (&self.shape, &other.shape) {
-            (Shape::Plain, Shape::Plain) | (Shape::Check(_), Shape::Check(_)) | (Shape::Field(_), Shape::Field(_)) => true,
+            (Shape::Plain, Shape::Plain) | (Shape::Check(_), Shape::Check(_)) | (Shape::Field(_), Shape::Field(_))
+            | (Shape::Status(..), Shape::Status(..)) => true,
+            (Shape::Progress { step_row: a, .. }, Shape::Progress { step_row: b, .. }) => a == b,
             (Shape::Choice(a, _), Shape::Choice(b, _)) => a == b,
             _ => false,
         }
@@ -177,6 +284,7 @@ impl Shown {
 }
 
 const EMPTY_KEY: &str = "\0empty";
+const LOADING: &str = "Mess_Loading";
 
 struct Entry<A> {
     key: ScreenKey,
@@ -218,25 +326,62 @@ pub struct Ui<A> {
     timers: Vec<(Duration, Timer<A>)>,
     top_told: Option<ScreenKey>,
     quit: bool,
+    sender: Sender<A>,
+    tasks: HashMap<u64, Finished<A>>,
+    foreground: bool,
     /// Message ids in details, as the firmware shows them.
     texts: HashMap<String, String>,
 }
 
-impl<A> Default for Ui<A> { fn default() -> Self { Ui::new() } }
+impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 
-impl<A> Ui<A> {
+impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
-        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new() }
+        Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
+             sender: Sender::new(), tasks: HashMap::new(), foreground: false }
     }
     /// Whether a callback asked to stop.
     pub fn quitting(&self) -> bool { self.quit }
     /// Timers asked for since the last call, to schedule (see [`Ui::timer`]).
     pub fn take_timers(&mut self) -> Vec<(Duration, Timer<A>)> { std::mem::take(&mut self.timers) }
 
-    fn ctx(&self, this: Option<ScreenKey>) -> Ctx<A> { Ctx { ops: Vec::new(), this, next_screen: self.next_screen, next_key: self.next_key } }
+    fn ctx(&self, this: Option<ScreenKey>) -> Ctx<A> {
+        Ctx { ops: Vec::new(), this, next_screen: self.next_screen, next_key: self.next_key, sender: self.sender.clone(), foreground: self.foreground }
+    }
+    /// A [`Sender`] to this app's screens.
+    pub fn sender(&self) -> Sender<A> { self.sender.clone() }
+    /// Write a byte to `wake` whenever something is sent, so a loop watching its other end
+    /// knows to call [`Ui::receive`] ([`crate::run`] does this).
+    pub fn set_waker(&mut self, wake: UnixStream) { *self.sender.inbox.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake); }
+
+    /// Run what was sent from other threads, and finished tasks' callbacks.
+    pub fn receive(&mut self, native: &mut dyn Native, app: &mut A) -> Result<()> {
+        let mut ctx = self.ctx(None);
+        for mail in self.sender.take() {
+            match mail {
+                Mail::Run(run) => run(app, &mut ctx),
+                Mail::Done(id, value) => { if let Some(done) = self.tasks.remove(&id) { done(app, &mut ctx, value); } }
+            }
+        }
+        self.settle(native, app, ctx)
+    }
+
+    /// Tell every screen, bottom first, when the app came to the foreground or left it.
+    fn check_foreground(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>) {
+        let now = native.foreground();
+        if now == self.foreground { return; }
+        self.foreground = now;
+        ctx.foreground = now;
+        for entry in &mut self.stack {
+            ctx.this = Some(entry.key);
+            entry.screen.foreground(app, ctx, now);
+        }
+        ctx.this = None;
+    }
 
     /// Show the bottom screen, on the root.
     pub fn start(&mut self, native: &mut dyn Native, app: &mut A, base: impl Screen<A> + 'static) -> Result<()> {
+        self.foreground = native.foreground();
         let mut ctx = self.ctx(None);
         ctx.push(base);
         self.settle(native, app, ctx)
@@ -267,6 +412,7 @@ impl<A> Ui<A> {
     /// A surface's input, or a state change (draw again).
     pub fn input(&mut self, native: &mut dyn Native, app: &mut A, input: Input) -> Result<()> {
         let mut ctx = self.ctx(None);
+        if input == Input::State { self.check_foreground(native, app, &mut ctx); }
         if let Some(i) = self.stack.len().checked_sub(1) {
             match input {
                 Input::State => {}
@@ -305,8 +451,9 @@ impl<A> Ui<A> {
         let Some(item) = entry.items.get(index) else { return Ok(()) };
         ctx.this = Some(entry.key);
         match &item.kind {
-            Kind::Plain => {}
+            Kind::Plain | Kind::Status { .. } | Kind::Progress { .. } => {}
             Kind::Open(run) => { let run = run.clone(); run(app, ctx); }
+            Kind::Fold { expanded, fold } => { let (fold, open) = (fold.clone(), !*expanded); fold(app, ctx, open); }
             Kind::Check { toggle, .. } => { let (toggle, on) = (toggle.clone(), native.toggle(screen, id)?); toggle(app, ctx, on); }
             Kind::Field { commit, .. } => { let (commit, value) = (commit.clone(), native.text(screen, id)?); commit(app, ctx, value); }
             Kind::Choice { chosen, .. } => { let (chosen, index) = (chosen.clone(), native.choice(screen, id)?); chosen(app, ctx, index); }
@@ -317,9 +464,17 @@ impl<A> Ui<A> {
     /// The menu key: the row in hand's actions, then the screen's.
     fn menu_key(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, screen: ScreenId) -> Result<()> {
         let Some(entry) = self.stack.iter().find(|e| e.native == screen) else { return Ok(()) };
-        let mut actions: Vec<Action<A>> = entry.in_hand.as_ref()
-            .and_then(|key| entry.items.iter().find(|i| &i.key == key))
-            .map(|item| item.actions.clone()).unwrap_or_default();
+        if let Some(tree) = entry.screen.menu(app) {
+            if !tree.is_empty() { self.show_menu(native, ctx, vec![(tree, 0)], None)?; }
+            return Ok(());
+        }
+        let in_hand = entry.in_hand.as_ref().and_then(|key| entry.items.iter().find(|i| &i.key == key));
+        let mut actions: Vec<Action<A>> = Vec::new();
+        if let Some(Item { kind: Kind::Fold { expanded, fold }, .. }) = in_hand {
+            let (fold, open) = (fold.clone(), !*expanded);
+            actions.push(Action::new(if open { "Mess_Show" } else { "Mess_Hide" }, move |app, ui| fold(app, ui, open)));
+        }
+        actions.extend(in_hand.map(|item| item.actions.clone()).unwrap_or_default());
         actions.extend(entry.screen.actions(app));
         if actions.is_empty() { return Ok(()); }
         let id = ctx.screen_id();
@@ -410,8 +565,8 @@ impl<A> Ui<A> {
             let top = self.stack.last().map(|e| e.key);
             if top != self.top_told {
                 self.top_told = top;
+                let mut ctx = self.ctx(top);
                 if let Some(entry) = self.stack.last_mut() {
-                    let mut ctx = Ctx { ops: Vec::new(), this: Some(entry.key), next_screen: self.next_screen, next_key: self.next_key };
                     entry.screen.on_top(app, &mut ctx);
                     pending.push(ctx);
                     continue;
@@ -425,20 +580,37 @@ impl<A> Ui<A> {
 
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
         match op {
-            Op::Push(key, mut screen) => {
-                let base = self.stack.is_empty();
-                let surface = matches!(screen.view(app), View::Surface(_));
-                let id = if base && !surface { ROOT } else { self.next_screen += 1; ScreenId(self.next_screen) };
-                match (base, surface) {
-                    (true, false) => native.can_back(ROOT, true)?,
-                    (_, true) => {
-                        let flags = match screen.view(app) { View::Surface(s) => bread_app::SurfaceFlags { can_back: true, ..s.flags }, _ => unreachable!() };
-                        native.push_surface(id, flags)?;
-                    }
-                    (false, false) => native.push(id)?,
-                }
-                self.stack.push(Entry { key, screen, native: id, surface, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None });
+            Op::Push(key, screen) => {
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                let entry = self.show_native(native, app, entry)?;
+                self.stack.push(entry);
             }
+            Op::Insert(key, screen, above) => {
+                if let Some(at) = self.stack.iter().position(|e| e.key == above) {
+                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                    self.restack(native, app, at + 1, false, Some(entry))?;
+                }
+            }
+            Op::Replace(old, key, screen) => {
+                let Some(at) = self.stack.iter().position(|e| e.key == old) else { return Ok(None) };
+                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None };
+                let mut gone = if at == 0 {
+                    // The bottom screen is the root: it stays, showing the new screen.
+                    let base = &mut self.stack[0];
+                    let gone = std::mem::replace(base, Entry { native: base.native, surface: base.surface, ..entry });
+                    if self.stack.len() == 1 { self.top_told = None; }
+                    gone
+                } else {
+                    self.restack(native, app, at, true, Some(entry))?.expect("the replaced screen")
+                };
+                let mut ctx = self.ctx(Some(gone.key));
+                gone.screen.closed(app, &mut ctx);
+                ctx.this = None;
+                return Ok(Some(ctx));
+            }
+            Op::Toast(text, feedback) => native.toast(&text, feedback.code())?,
+            Op::Focus(activity) => { native.focus(activity)?; }
+            Op::Spawn(id, done) => { self.tasks.insert(id, done); }
             Op::Close(key) => {
                 let index = match key { Some(k) => self.stack.iter().position(|e| e.key == k), None => self.stack.len().checked_sub(1) };
                 if let Some(i) = index { return Ok(Some(self.close_from(native, app, i)?)); }
@@ -496,6 +668,34 @@ impl<A> Ui<A> {
         Ok(None)
     }
 
+    /// Make `entry`'s native screen: the root for a bottom list, else a pushed list or surface.
+    fn show_native(&mut self, native: &mut dyn Native, app: &mut A, mut entry: Entry<A>) -> Result<Entry<A>> {
+        let base = self.stack.is_empty();
+        let view = entry.screen.view(app);
+        entry.surface = matches!(view, View::Surface(_));
+        entry.native = if base && !entry.surface { ROOT } else { self.next_screen += 1; ScreenId(self.next_screen) };
+        entry.shown = None;
+        match (base, view) {
+            (_, View::Surface(s)) => native.push_surface(entry.native, bread_app::SurfaceFlags { can_back: true, ..s.flags })?,
+            (true, View::List { .. }) => native.can_back(ROOT, true)?,
+            (false, View::List { .. }) => native.push(entry.native)?,
+        }
+        Ok(entry)
+    }
+
+    /// Take the screens from `at` up off the reader, drop the one at `at` (`remove`), put `new`
+    /// there, and show the rest over it again (each rebuilt, row in hand kept, when it is on top).
+    fn restack(&mut self, native: &mut dyn Native, app: &mut A, at: usize, remove: bool, new: Option<Entry<A>>) -> Result<Option<Entry<A>>> {
+        if let Some(entry) = self.stack.get(at) { native.pop(entry.native)?; }
+        let mut lifted: Vec<Entry<A>> = self.stack.drain(at.min(self.stack.len())..).collect();
+        let removed = if remove && !lifted.is_empty() { Some(lifted.remove(0)) } else { None };
+        for entry in new.into_iter().chain(lifted) {
+            let entry = self.show_native(native, app, entry)?;
+            self.stack.push(entry);
+        }
+        Ok(removed)
+    }
+
     /// Close the screen at `i` and every screen over it, top first. The bottom screen stays: closing
     /// it goes to the device's home screen.
     fn close_from(&mut self, native: &mut dyn Native, app: &mut A, i: usize) -> Result<Ctx<A>> {
@@ -514,19 +714,28 @@ impl<A> Ui<A> {
     /// Bring the screen at `i` in line with its view.
     fn show(&mut self, native: &mut dyn Native, app: &mut A, i: usize) -> Result<()> {
         let view = self.stack[i].screen.view(app);
+        let loaded = self.stack[i].screen.loaded(app);
         match view {
             View::Surface(surface) => { present(native, &surface)?; }
             View::List { items, empty } => {
+                let (items, empty) = if loaded { (items, empty) } else { (Vec::new(), LOADING.to_string()) };
                 let details: Vec<String> = items.iter().map(|item| translate(&mut self.texts, native, &item.detail)).collect();
                 let entry = &mut self.stack[i];
                 let mut rows: Vec<Shown> = items.iter().zip(&details).map(|(item, detail)| {
                     let shape = match &item.kind {
-                        Kind::Plain | Kind::Open(_) => Shape::Plain,
+                        Kind::Plain | Kind::Open(_) | Kind::Fold { .. } => Shape::Plain,
+                        Kind::Status { announce } => Shape::Status(
+                            if detail.is_empty() { item.text.clone() } else { format!("{}, {detail}", item.text) }, *announce),
+                        Kind::Progress { done, total, step } => Shape::Progress { step_row: step.is_some(), done: *done, total: *total, step: step.clone() },
                         Kind::Check { checked, .. } => Shape::Check(*checked),
                         Kind::Field { value, .. } => Shape::Field(value.clone()),
                         Kind::Choice { options, selected, .. } => Shape::Choice(options.clone(), *selected),
                     };
-                    let label = if shape == Shape::Plain && !detail.is_empty() { format!("{}, {detail}", item.text) } else { item.text.clone() };
+                    let label = match shape {
+                        Shape::Plain if !detail.is_empty() => format!("{}, {detail}", item.text),
+                        Shape::Status(..) => String::new(),
+                        _ => item.text.clone(),
+                    };
                     Shown { id: entry.row_id(&item.key), key: item.key.clone(), label, shape }
                 }).collect();
                 if rows.is_empty() { rows.push(Shown { id: entry.row_id(EMPTY_KEY), key: EMPTY_KEY.into(), label: empty, shape: Shape::Plain }); }
@@ -583,6 +792,9 @@ fn sync_list(native: &mut dyn Native, screen: ScreenId, old: Option<&[Shown]>, n
                 (Shape::Check(a), Shape::Check(b)) if a != b => native.set_toggle(screen, n.id, *b)?,
                 (Shape::Field(a), Shape::Field(b)) if a != b => native.set_text(screen, n.id, b)?,
                 (Shape::Choice(_, a), Shape::Choice(_, b)) if a != b => native.set_choice(screen, n.id, *b)?,
+                (Shape::Status(a, _), Shape::Status(b, announce)) if a != b => native.set_status(screen, n.id, b, *announce)?,
+                (Shape::Progress { done: d, total: t, step: s, .. }, Shape::Progress { done, total, step, .. }) if (d, t, s) != (done, total, step) =>
+                    native.update_progress(screen, n.id, *done, *total, if s != step { step.as_deref() } else { None })?,
                 _ => {}
             }
         }
@@ -591,7 +803,9 @@ fn sync_list(native: &mut dyn Native, screen: ScreenId, old: Option<&[Shown]>, n
     let plain = old.iter().chain(new).all(|r| !r.widget());
     let kept_old: Vec<&str> = old.iter().map(|r| r.key.as_str()).filter(|k| new.iter().any(|n| n.key == *k)).collect();
     let kept_new: Vec<&str> = new.iter().map(|r| r.key.as_str()).filter(|k| old.iter().any(|o| o.key == *k)).collect();
-    if !plain || kept_old != kept_new { return rebuild(native, screen, new, flags, in_hand); }
+    // With no row staying there is no place to keep: rebuild, so the cursor starts at the top
+    // (inserting into an emptied list would leave it on the last row inserted).
+    if !plain || kept_old != kept_new || kept_old.is_empty() { return rebuild(native, screen, new, flags, in_hand); }
     // Same order for the rows that stay: remove the gone (from the end), insert the new (in order).
     for index in (0..old.len()).rev() {
         if !new.iter().any(|n| n.key == old[index].key) { native.remove_row(screen, index)?; }
@@ -620,6 +834,11 @@ fn rebuild(native: &mut dyn Native, screen: ScreenId, rows: &[Shown], flags: &[b
                 Shape::Choice(options, selected) => {
                     let options: Vec<&str> = options.iter().map(String::as_str).collect();
                     native.add_choice(screen, row.id, &row.label, &options, *selected)?;
+                }
+                Shape::Status(text, _) => native.add_status(screen, row.id, text)?,
+                Shape::Progress { step_row, done, total, step } => {
+                    native.add_progress(screen, row.id, &row.label, *step_row)?;
+                    if *done != 0 || *total != 0 || step.is_some() { native.update_progress(screen, row.id, *done, *total, step.as_deref())?; }
                 }
             }
         }
