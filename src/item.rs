@@ -114,20 +114,25 @@ pub struct Surface {
     pub flags: SurfaceFlags,
 }
 
-/// A sound the firmware plays with a toast ([`Ctx::toast`]), as its own messages do.
+/// A sound the firmware plays, with a toast ([`Ctx::toast`]) or alone ([`Ctx::sound`]), as its
+/// own messages do. The NLS eReader's firmware plays none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Feedback {
     #[default]
     None,
+    /// The error tone.
     Error,
+    /// The tone for a key that does nothing here.
     InvalidKey,
-    Completed,
+    /// The tone for the start or end of a list or text.
+    Boundary,
+    /// The firmware's default tone.
     Default,
 }
 impl Feedback {
     /// The firmware's FeedbackType.
     pub fn code(self) -> i32 {
-        match self { Feedback::None => 0, Feedback::Error => 6, Feedback::InvalidKey => 8, Feedback::Completed => 19, Feedback::Default => 22 }
+        match self { Feedback::None => 0, Feedback::Error => 6, Feedback::InvalidKey => 8, Feedback::Boundary => 21, Feedback::Default => 22 }
     }
 }
 

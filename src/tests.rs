@@ -63,6 +63,8 @@ impl Native for Fake {
     fn set_wait(&mut self, s: ScreenId, m: &str) -> Result<()> { self.log(format!("setwait {} {m}", s.0)) }
     fn progress(&mut self, s: ScreenId, d: u32, t: u32) -> Result<()> { self.log(format!("progress {} {d}/{t}", s.0)) }
     fn speak(&mut self, t: &str) -> Result<bool> { self.log(format!("say {t}")).map(|_| true) }
+    fn speak_after(&mut self, t: &str) -> Result<bool> { self.log(format!("sayafter {t}")).map(|_| true) }
+    fn feedback(&mut self, f: i32) -> Result<bool> { self.log(format!("sound {f}")).map(|_| true) }
     fn home(&mut self) -> Result<()> { self.log("home".into()) }
     fn toast(&mut self, t: &str, f: i32) -> Result<()> { self.log(format!("toast {t} {f}")) }
     fn focus(&mut self, a: i32) -> Result<bool> { self.log(format!("focus {a}")).map(|_| true) }
@@ -550,14 +552,29 @@ fn insert_goes_under_the_top_and_replace_swaps_a_screen_in_place() {
 fn toasts_focus_and_the_foreground_reach_the_reader_and_every_screen() {
     let (mut s, mut f) = (State::default(), Fake::default());
     let mut ui = started(&mut s, &mut f, Named("base"));
-    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| { ui.push(Named("top")); ui.toast("hi", Feedback::Completed); ui.focus(1004); })).unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| { ui.push(Named("top")); ui.toast("hi", Feedback::Boundary); ui.focus(1004); })).unwrap();
     let calls = f.take();
-    assert!(calls.contains(&"toast hi 19".to_string()) && calls.contains(&"focus 1004".to_string()), "{calls:?}");
+    assert!(calls.contains(&"toast hi 21".to_string()) && calls.contains(&"focus 1004".to_string()), "{calls:?}");
     f.foreground = true;
     ui.input(&mut f, &mut s, Input::State).unwrap();
     assert_eq!(s.log, ["base true", "top true"], "bottom first");
     ui.input(&mut f, &mut s, Input::State).unwrap();
     assert_eq!(s.log.len(), 2, "told only on a change");
+}
+
+#[test]
+fn speech_after_waits_for_the_screens_and_sounds_play_at_once() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let mut ui = started(&mut s, &mut f, Named("base"));
+    f.take();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut State, ui: &mut Ctx<State>| {
+        ui.say_after("pushed"); ui.push(Named("top")); ui.sound(Feedback::Error); ui.say("now");
+    })).unwrap();
+    let calls = f.take();
+    let at = |what: &str| calls.iter().position(|c| c.starts_with(what)).unwrap_or_else(|| panic!("{what}: {calls:?}"));
+    assert!(at("sound 6") < at("say now"), "{calls:?}");
+    assert_eq!(calls.last().map(String::as_str), Some("sayafter pushed"), "after the top screen is shown: {calls:?}");
+    assert!(at("rows") < at("sayafter pushed"));
 }
 
 #[test]

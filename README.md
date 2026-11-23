@@ -20,7 +20,9 @@ An app is a stack of **screens** over its own state `A`:
 
   A field the app didn't change is never set, so typing in progress is never overwritten.
 - **Callbacks act through `Ctx`:**
-  - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand), `say`;
+  - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand);
+  - `say` (interrupting), `say_after` (after what the screens say once brought up to date, such as
+    the row now in hand), and `sound` (a firmware tone, such as the error tone);
   - `toast` (the firmware's notification, with a sound, also from the background), `focus`
     (another app's activity), and `foreground` (whether the app is in it);
   - the firmware's dialogs: `confirm`, `choose`, `ask_line` (or its editor), `form` (read back as
@@ -60,8 +62,8 @@ Some things the Orbit and BrailleSense SDKs do have no place here:
 - **The firmware's own words for a folded row:** there are none, so a folding row says its state
   in its detail where the rows under it do not.
 
-An error tone (`Displayer::playFeedback`) and speech queued after what is being said
-(`speakPhrase`'s flags) are in the firmware but not yet in the runtime.
+The NLS eReader's firmware plays no tones (`sound`, or a toast's) and, without Cellshock's
+nls-speech, says nothing.
 
 ### The file picker
 

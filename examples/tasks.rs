@@ -1,10 +1,12 @@
 //! A task list in the reader's own widgets: check boxes, actions on the menu key (rename, delete),
 //! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
 //! thread of its own behind a wait screen, about in the document reader, export and import through
-//! the file picker, a reminder toast). The tasks load on a thread (the list reads "loading" until
-//! they arrive); a summary row folds open to a status row and, while syncing, a progress row; the
-//! app logs coming to the foreground and leaving it. Arguments: app name, activity, service (the
-//! firmware menu passes the activity); `--sdk-abi` and `--probe` check without opening a UI.
+//! the file picker, a reminder toast). "deleted" is said after the row that takes the deleted
+//! one's place; clearing with none done plays the error tone. The tasks load on a thread (the list
+//! reads "loading" until they arrive); a summary row folds open to a status row and, while
+//! syncing, a progress row; the app logs coming to the foreground and leaving it. Arguments: app
+//! name, activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe`
+//! check without opening a UI.
 use bread_app::{App, Options, WaitFlags};
 use bread_ui::{run, Ctx, Feedback, Field, Item, ListScreen, MenuItem, Picker};
 use std::time::Duration;
@@ -63,7 +65,7 @@ fn main() -> bread_app::Result<()> {
                     });
                 })
                 .action("delete", move |_, ui| ui.confirm("delete this task?", move |t: &mut Tasks, ui, yes| {
-                    if yes { t.tasks.retain(|x| x.id != id); log("deleted"); ui.say("deleted"); }
+                    if yes { t.tasks.retain(|x| x.id != id); log("deleted"); ui.say_after("deleted"); }
                 })));
         }
         let done = t.tasks.iter().filter(|x| x.done).count();
@@ -86,7 +88,9 @@ fn main() -> bread_app::Result<()> {
     })
     .foreground(|_, _, on| log(format!("foreground {on}")))
     .action("add task", add_task)
-    .action("clear done", |_, ui| ui.confirm("clear done tasks?", |t: &mut Tasks, _, yes| if yes { t.tasks.retain(|x| !x.done); log("cleared"); }))
+    .action("clear done", |t: &mut Tasks, ui| if t.tasks.iter().any(|x| x.done) {
+        ui.confirm("clear done tasks?", |t: &mut Tasks, _, yes| if yes { t.tasks.retain(|x| !x.done); log("cleared"); });
+    } else { ui.sound(Feedback::Error); ui.say("no tasks done"); log("nothing to clear"); })
     .action("sort", |_, ui| ui.menu(vec![MenuItem::submenu("by", vec![
         MenuItem::new("order added", |t: &mut Tasks, _| { t.by_name = false; log("sorted by order"); }),
         MenuItem::new("name", |t: &mut Tasks, _| { t.by_name = true; log("sorted by name"); }),

@@ -122,6 +122,8 @@ enum Op<A> {
     Close(Option<ScreenKey>),
     Land(String),
     Say(String),
+    SayAfter(String),
+    Sound(Feedback),
     Confirm(ScreenId, String, Once<A, bool>),
     Choose(ScreenId, Vec<String>, usize, Once<A, Option<usize>>),
     Line(ScreenId, String, String, bool, Once<A, Option<String>>),
@@ -179,6 +181,13 @@ impl<A> Ctx<A> {
     pub fn land(&mut self, key: impl Into<String>) { self.ops.push(Op::Land(key.into())); }
     /// Speak now, interrupting other speech.
     pub fn say(&mut self, text: impl Into<String>) { self.ops.push(Op::Say(text.into())); }
+    /// Speak once the screens are brought up to date, after what they say (the row now in hand)
+    /// rather than interrupting it: "deleted" after the row that took the deleted one's place.
+    /// Moving to another row still cuts it off.
+    pub fn say_after(&mut self, text: impl Into<String>) { self.ops.push(Op::SayAfter(text.into())); }
+    /// A firmware sound now, such as [`Feedback::Error`] for something that cannot be done.
+    /// The NLS eReader's firmware plays none.
+    pub fn sound(&mut self, feedback: Feedback) { self.ops.push(Op::Sound(feedback)); }
     /// A toast from the firmware's notification centre, over whatever is current, also while
     /// the app is in the background, with a sound.
     pub fn toast(&mut self, text: impl Into<String>, feedback: Feedback) { self.ops.push(Op::Toast(text.into(), feedback)); }
@@ -329,6 +338,8 @@ pub struct Ui<A> {
     sender: Sender<A>,
     tasks: HashMap<u64, Finished<A>>,
     foreground: bool,
+    /// Speech for after the screens are brought up to date ([`Ctx::say_after`]).
+    after_sync: Vec<String>,
     /// Message ids in details, as the firmware shows them.
     texts: HashMap<String, String>,
 }
@@ -338,7 +349,7 @@ impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
         Ui { stack: Vec::new(), dialogs: HashMap::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
-             sender: Sender::new(), tasks: HashMap::new(), foreground: false }
+             sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new() }
     }
     /// Whether a callback asked to stop.
     pub fn quitting(&self) -> bool { self.quit }
@@ -575,6 +586,7 @@ impl<A: 'static> Ui<A> {
             break;
         }
         if let Some(i) = self.stack.len().checked_sub(1) { self.show(native, app, i)?; }
+        for text in std::mem::take(&mut self.after_sync) { native.speak_after(&text)?; }
         Ok(())
     }
 
@@ -622,6 +634,8 @@ impl<A: 'static> Ui<A> {
                 }
             }
             Op::Say(text) => { native.speak(&text)?; }
+            Op::SayAfter(text) => self.after_sync.push(text),
+            Op::Sound(feedback) => { native.feedback(feedback.code())?; }
             Op::Confirm(id, question, done) => { native.ask(id, &question)?; self.dialogs.insert(id.0, Dialog::Confirm(done)); }
             Op::Choose(id, options, selected, done) => {
                 let names: Vec<&str> = options.iter().map(String::as_str).collect();
