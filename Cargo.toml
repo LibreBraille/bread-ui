@@ -13,6 +13,6 @@ bread-app = { git = "ssh://git@github.com/LibreBraille/bread-app.git" }
 # `cargo bread package --example tasks` (cargo-bread, in bread-app's repository).
 [package.metadata.bread.examples.tasks]
 app = "bread-ui-tasks"
-id = 1005
+app-id = "org.librebraille.bread-ui.tasks"
 name = "tasks demo"
 description = "bread-ui's tasks example (Rust), with its file picker."
