@@ -35,11 +35,12 @@ An app is a stack of **screens** over its own state `A`:
   - `live_form`: the firmware's form, its fields the app's while it is open (`LiveForm`). Each
     change is told as it is made (`FormChange`: a line confirmed, an option chosen, a check
     flipped, the field in hand moved), and the fields are read again after it: choices, checks
-    and lines to read set in place, a value the app does not take put back, and, when the fields
+    and lines to read set in place, and a value the app does not take put back. With runtime
+    0.3-5 the form itself is changed in place: lines set (what is being typed is kept), fields
+    removed, added and moved, the cursor staying on its field. Before 0.3-5, when the fields
     themselves change (a refusal line added, a field relabelled) or the app rewrites a line (which
-    the reader refuses to set while it is being edited), a fresh form in its place on the field in
-    hand. The
-    confirm and cancel rows close it; a field's actions are on the menu key where the reader's
+    the reader refuses to set while it is being edited), a fresh form takes its place on the field
+    in hand. The confirm and cancel rows close it; a field's actions are on the menu key where the reader's
     runtime reports it on a form;
   - timers with `after`, and `home` and `quit`.
 - **Other threads** reach the screens: `spawn` runs work on a thread and its callback on the app's
@@ -200,9 +201,9 @@ bread-app and bread-sys are private LibreBraille repositories fetched over SSH.
   temporary folders.
 - **Simulator:** [bread-uitest](https://github.com/LibreBraille/bread-uitest)'s `rust-tasks`
   scenario runs `examples/tasks.rs` against the real 2.6.0 and 3.1.0 firmware, and
-  `rust-live-form` its profile, a live form. The fresh form a live form swaps in is spoken as the
-  field the reader moved to, the screen under the form, then the field in hand (each cutting off
-  the last); speech the app gives `say_after` waits until after it.
+  `rust-live-form` its profile, a live form. Before runtime 0.3-5, the fresh form a live form
+  swaps in is spoken as the field the reader moved to, the screen under the form, then the field
+  in hand (each cutting off the last); speech the app gives `say_after` waits until after it.
 
 On a 20-cell display, a check box's label and state together must fit the line, or the state moves
 to the next panning segment, as the firmware's own toggles do.

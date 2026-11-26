@@ -13,6 +13,7 @@ struct Fake {
     value_text: String,
     foreground: bool,
     system_next: u32,
+    live_forms: bool,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -27,6 +28,8 @@ impl Native for Fake {
     fn label(&mut self, s: ScreenId, i: usize, t: &str) -> Result<()> { self.log(format!("label {} {i} {t}", s.0)) }
     fn insert_row(&mut self, s: ScreenId, i: usize, _id: u32, l: &str) -> Result<()> { self.log(format!("insert {} {i} {l}", s.0)) }
     fn remove_row(&mut self, s: ScreenId, i: usize) -> Result<()> { self.log(format!("remove {} {i}", s.0)) }
+    fn move_row(&mut self, s: ScreenId, from: usize, to: usize) -> Result<()> { self.log(format!("move {} {from} {to}", s.0)) }
+    fn live_forms(&self) -> bool { self.live_forms }
     fn cursor(&mut self, s: ScreenId, i: usize) -> Result<()> { self.log(format!("cursor {} {i}", s.0)) }
     fn can_back(&mut self, s: ScreenId, c: bool) -> Result<()> { self.log(format!("canback {} {c}", s.0)) }
     fn add_toggle(&mut self, s: ScreenId, _id: u32, l: &str, on: bool) -> Result<()> { self.log(format!("toggle {} {l} {on}", s.0)) }
@@ -905,6 +908,39 @@ fn a_live_form_sets_what_the_app_changes_and_puts_back_what_it_refuses() {
     s.name = "dee".into();
     ui.refresh(&mut f, &mut s).unwrap();
     assert!(f.take().is_empty(), "answered: closed");
+}
+
+#[test]
+fn a_live_form_on_runtime_0_3_5_is_changed_in_place() {
+    let (mut s, mut f, mut ui, form) = open_settings(Settings { refuse_dark: true, ..Default::default() }, None);
+    f.live_forms = true;
+    f.take();
+    // A line is set in place: the runtime keeps what is being typed.
+    s.name = "cy".into();
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert_eq!(f.take(), [format!("settext {form} cy")]);
+    // Refused: the refusal line is added and moved to the top, and the check put back.
+    ui.event(&mut f, &mut s, Event::Focused { screen: ScreenId(form), id: 3, index: Some(2) }).unwrap();
+    f.toggles.insert(3, true);
+    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 3 }).unwrap();
+    assert_eq!(f.take(), [format!("status {form} no dark mode"), format!("move {form} 3 0"), format!("settoggle {form} false")]);
+    // A field added: speech waits for the reader to apply it, as after a swap.
+    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.extra = true; ui.say_after("one more"); })).unwrap();
+    assert_eq!(f.take(), [format!("text {form} extra=")]);
+    let (_, run) = ui.take_timers().into_iter().next().expect("waits");
+    ui.timer(&mut f, &mut s, run).unwrap();
+    assert_eq!(f.take(), ["sayafter one more"]);
+    // Only a value set: said straight away.
+    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.size = 1; ui.say_after("large"); })).unwrap();
+    assert_eq!(f.take(), [format!("setchoice {form} 1"), "sayafter large".to_string()]);
+    s.refusal = None;
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert_eq!(f.take(), [format!("remove {form} 0")]);
+    // Events go on from the same form, its widgets keeping their ids.
+    f.texts.insert(5, "x".into());
+    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 5 }).unwrap();
+    assert_eq!(s.log.last().unwrap(), r#"Line { key: "extra", value: "x" }"#);
+    assert_eq!(f.take(), [format!("settext {form} ")], "not kept by the app: put back");
 }
 
 #[test]
