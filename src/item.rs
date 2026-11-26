@@ -247,6 +247,20 @@ impl Field {
     }
 }
 
+/// What the person did on a live form ([`crate::LiveForm`]), by the field's key. The reader already
+/// shows it; the app's next fields decide what stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormChange {
+    /// A line confirmed with Enter: its text.
+    Line { key: String, value: String },
+    /// An option chosen: its index.
+    Choice { key: String, index: usize },
+    /// A check box flipped: whether it is checked now.
+    Check { key: String, checked: bool },
+    /// The field in hand changed, to the one with this key.
+    Focus { key: String },
+}
+
 /// What a form held when it was confirmed, by each field's key. A key the form had no such field
 /// of panics, so a misspelt key is found at once rather than read as empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

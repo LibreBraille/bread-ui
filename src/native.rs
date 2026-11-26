@@ -36,6 +36,11 @@ pub trait Native {
     fn editor(&mut self, screen: ScreenId, label: &str, initial: &str) -> Result<()>;
     fn editor_text(&self, screen: ScreenId) -> Result<String>;
     fn form(&mut self, screen: ScreenId, title: &str) -> Result<()>;
+    /// A form whose confirm and cancel rows say `confirm` and `cancel`.
+    fn form_with(&mut self, screen: ScreenId, title: &str, confirm: &str, cancel: &str) -> Result<()> {
+        let _ = (confirm, cancel);
+        self.form(screen, title)
+    }
     fn document(&mut self, screen: ScreenId, text: &str) -> Result<()>;
     fn message(&mut self, screen: ScreenId, text: &str, timeout: Option<Duration>) -> Result<()>;
     fn wait(&mut self, screen: ScreenId, message: &str, flags: WaitFlags) -> Result<()>;
@@ -104,6 +109,7 @@ impl Native for App {
     fn editor(&mut self, screen: ScreenId, label: &str, initial: &str) -> Result<()> { App::editor(self, screen, label, initial) }
     fn editor_text(&self, screen: ScreenId) -> Result<String> { App::editor_text(self, screen) }
     fn form(&mut self, screen: ScreenId, title: &str) -> Result<()> { App::form(self, screen, title, text::OK, text::CANCEL) }
+    fn form_with(&mut self, screen: ScreenId, title: &str, confirm: &str, cancel: &str) -> Result<()> { App::form(self, screen, title, confirm, cancel) }
     fn document(&mut self, screen: ScreenId, text: &str) -> Result<()> { App::document(self, screen, text) }
     fn message(&mut self, screen: ScreenId, text: &str, timeout: Option<Duration>) -> Result<()> { App::message(self, screen, text, timeout, 0) }
     fn wait(&mut self, screen: ScreenId, message: &str, flags: WaitFlags) -> Result<()> { App::wait(self, screen, message, flags) }
