@@ -186,6 +186,10 @@ fn main() -> bread_app::Result<()> {
                 _ => {}
             }
         })
+        // On the menu key, on a reader whose runtime reports it on forms.
+        .actions(|_: &Tasks, key| if key == "owner" {
+            vec![bread_ui::Action::new("clear owner", |t: &mut Tasks, _| { t.owner.clear(); log("profile owner cleared"); })]
+        } else { Vec::new() })
         .on_confirm(|t: &mut Tasks, _| log(format!("profile done {} {}", t.owner, t.by_name)))
         .on_cancel(|_, _| log("profile closed")));
     });

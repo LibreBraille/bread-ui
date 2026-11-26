@@ -34,9 +34,11 @@ An app is a stack of **screens** over its own state `A`:
     replaced) is answered as cancelled (`false`, `None`, or its `cancelled`);
   - `live_form`: the firmware's form, its fields the app's while it is open (`LiveForm`). Each
     change is told as it is made (`FormChange`: a line confirmed, an option chosen, a check
-    flipped, the field in hand moved), and the fields are read again after it: values set in
-    place, a value the app does not take put back, and, when the fields themselves change (a
-    refusal line added, a field relabelled), a fresh form in its place on the field in hand. The
+    flipped, the field in hand moved), and the fields are read again after it: choices, checks
+    and lines to read set in place, a value the app does not take put back, and, when the fields
+    themselves change (a refusal line added, a field relabelled) or the app rewrites a line (which
+    the reader refuses to set while it is being edited), a fresh form in its place on the field in
+    hand. The
     confirm and cancel rows close it; a field's actions are on the menu key where the reader's
     runtime reports it on a form;
   - timers with `after`, and `home` and `quit`.

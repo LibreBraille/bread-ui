@@ -862,9 +862,16 @@ fn a_live_form_reports_each_change_as_it_happens() {
 fn a_live_form_sets_what_the_app_changes_and_puts_back_what_it_refuses() {
     let (mut s, mut f, mut ui, form) = open_settings(Settings { refuse_dark: true, ..Default::default() }, None);
     f.take();
+    s.size = 1;
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert_eq!(f.take(), [format!("setchoice {form} 1")]);
+    // A line the app rewrites is never set in place (the reader refuses it mid-edit): a fresh
+    // form holds it.
     s.name = "cy".into();
     ui.refresh(&mut f, &mut s).unwrap();
-    assert_eq!(f.take(), [format!("settext {form} cy")]);
+    let calls = f.take();
+    let form = id_of(&calls, "form ");
+    assert!(calls.contains(&format!("text {form} name=cy")) && !calls.iter().any(|c| c.starts_with("settext")), "{calls:?}");
     // Refused: the check is put back, and the fields change (a refusal line), so a fresh form
     // takes the old one's place, on the field in hand.
     ui.event(&mut f, &mut s, Event::Focused { screen: ScreenId(form), id: 3, index: Some(2) }).unwrap();
@@ -874,7 +881,7 @@ fn a_live_form_sets_what_the_app_changes_and_puts_back_what_it_refuses() {
     let fresh = id_of(&calls, "form ");
     assert!(fresh > form);
     assert_eq!(calls, [format!("pop {form}"), format!("form {fresh} settings"), format!("status {fresh} no dark mode"), format!("text {fresh} name=cy"),
-                       format!("choice {fresh} size s/l 0"), format!("toggle {fresh} dark false"), format!("cursor {fresh} 3")]);
+                       format!("choice {fresh} size s/l 1"), format!("toggle {fresh} dark false"), format!("cursor {fresh} 3")]);
     // Events go on from the fresh form; the old one's are no longer its. Speech for after the
     // swap waits for the reader to show the fresh form.
     ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.extra = true; ui.say_after("one more"); })).unwrap();

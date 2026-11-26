@@ -129,9 +129,9 @@ impl<A> Screen<A> for ListScreen<A> {
 /// A form whose fields the app keeps while it is open ([`Ctx::live_form`]): the firmware's own
 /// form, worked by the person as any, with what they do told as it happens ([`FormChange`]).
 /// `fields` is read again after everything that happens while it is open, and the reader is
-/// brought in line with it: values are set in place, and when the fields themselves change (one
-/// added, removed, relabelled, a choice's options) a fresh form takes its place, on the field in
-/// hand. A value the app does not take (its fields still hold the old one) is put back, and a
+/// brought in line with it: choices, checks and lines to read are set in place, and when the
+/// fields themselves change (one added, removed, relabelled, a choice's options) or the app
+/// rewrites a line's text, a fresh form takes its place, on the field in hand. A value the app does not take (its fields still hold the old one) is put back, and a
 /// refusal is a [`Field::Text`] line, so it stays on the form. The confirm row and the cancel row
 /// (or Exit) close it, as the firmware does: the app opens another to go on asking.
 pub struct LiveForm<A> {
@@ -951,10 +951,16 @@ impl<A: 'static> Ui<A> {
                 continue;
             }
             let fields = (live.form.fields)(app);
-            if same_fields(&live.shown, &fields) {
+            // A line's text is never set in place: the reader refuses it while the line is being
+            // edited (as it is again when the form comes back from a menu over it), and that
+            // refusal comes from the next poll, which stops the app. A fresh form holds it instead.
+            let lines_kept = live.shown.iter().zip(&fields).all(|((old, _), new)| match (old, new) {
+                (Field::Line { value: a, .. }, Field::Line { value: b, .. }) => a == b,
+                _ => true,
+            });
+            if same_fields(&live.shown, &fields) && lines_kept {
                 for ((old, n), new) in live.shown.iter_mut().zip(fields) {
                     match (&*old, &new) {
-                        (Field::Line { value: a, .. }, Field::Line { value: b, .. }) if a != b => native.set_text(screen, *n, b)?,
                         (Field::Choice { selected: a, .. }, Field::Choice { selected: b, .. }) if a != b => native.set_choice(screen, *n, *b)?,
                         (Field::Check { checked: a, .. }, Field::Check { checked: b, .. }) if a != b => native.set_toggle(screen, *n, *b)?,
                         (Field::Text { value: a, .. }, Field::Text { value: b, .. }) if a != b => native.set_status(screen, *n, b, false)?,
