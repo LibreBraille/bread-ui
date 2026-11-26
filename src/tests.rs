@@ -924,9 +924,15 @@ fn a_live_form_on_runtime_0_3_5_is_changed_in_place() {
     f.toggles.insert(3, true);
     ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 3 }).unwrap();
     assert_eq!(f.take(), [format!("status {form} no dark mode"), format!("move {form} 3 0"), format!("settoggle {form} false")]);
-    // Said straight away: no fresh form to wait for.
+    // A field added: speech waits for the reader to apply it, as after a swap.
     ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.extra = true; ui.say_after("one more"); })).unwrap();
-    assert_eq!(f.take(), [format!("text {form} extra="), "sayafter one more".to_string()]);
+    assert_eq!(f.take(), [format!("text {form} extra=")]);
+    let (_, run) = ui.take_timers().into_iter().next().expect("waits");
+    ui.timer(&mut f, &mut s, run).unwrap();
+    assert_eq!(f.take(), ["sayafter one more"]);
+    // Only a value set: said straight away.
+    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.size = 1; ui.say_after("large"); })).unwrap();
+    assert_eq!(f.take(), [format!("setchoice {form} 1"), "sayafter large".to_string()]);
     s.refusal = None;
     ui.refresh(&mut f, &mut s).unwrap();
     assert_eq!(f.take(), [format!("remove {form} 0")]);

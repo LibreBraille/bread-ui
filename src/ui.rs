@@ -878,8 +878,8 @@ impl<A: 'static> Ui<A> {
         let after = std::mem::take(&mut self.after_sync);
         let swapped = self.sync_forms(native, app)?;
         if (swapped || std::mem::take(&mut self.form_opened)) && !after.is_empty() {
-            // A live form opened or put in another's place speaks its field when the reader shows
-            // it, at the next poll: what is to be said after it waits for that.
+            // A live form opened, put in another's place or reshaped speaks or draws its field when
+            // the reader applies it, at the next poll: what is to be said after it waits for that.
             self.timers.push((SWAPPED_SPEECH, Box::new(move |_: &mut A, ui: &mut Ctx<A>| for text in after { ui.say_after(text); })));
         } else {
             for text in after { native.speak_after(&text)?; }
@@ -936,7 +936,8 @@ impl<A: 'static> Ui<A> {
     /// Bring every live form in line with its fields: changed in place where the runtime can
     /// (0.3-5); before that, values set in place, or a fresh form in its place when the fields
     /// themselves changed (only while nothing is open over it, which taking it off the reader would
-    /// close too). One that no longer stands is closed. Whether one was put in another's place.
+    /// close too). One that no longer stands is closed. Whether one was put in another's place or
+    /// had its fields changed in place.
     fn sync_forms(&mut self, native: &mut dyn Native, app: &mut A) -> Result<bool> {
         let mut swapped = false;
         let mut ids: Vec<u32> = self.dialogs.iter().filter(|(_, d)| matches!(d, Dialog::Live(_))).map(|(&id, _)| id).collect();
@@ -952,7 +953,9 @@ impl<A: 'static> Ui<A> {
             }
             let fields = (live.form.fields)(app);
             if native.live_forms() {
-                reshape(native, screen, &mut live.shown, fields)?;
+                // Fields added, removed or moved redraw the reader's line when the runtime applies
+                // them, which would cut off speech given now: it waits, as after a swap.
+                swapped |= reshape(native, screen, &mut live.shown, fields)?;
                 live.moved_on = false;
                 continue;
             }
@@ -1222,13 +1225,15 @@ fn add_field(native: &mut dyn Native, id: ScreenId, row: u32, field: &Field) -> 
 /// Change a showing form's widgets into `fields` in place (runtime 0.3-5): those gone removed, new
 /// ones added and moved into place, values set where the app changed them. The reader keeps the
 /// cursor on its field; a line being typed in keeps what was typed (the app's value is what Exit
-/// puts back).
-fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u32)>, fields: Vec<Field>) -> Result<()> {
+/// puts back). Whether its fields changed, not only their values.
+fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u32)>, fields: Vec<Field>) -> Result<bool> {
+    let mut changed = false;
     for at in (0..shown.len()).rev() {
         let kept = fields.iter().any(|new| new.key() == shown[at].0.key() && same_field(&shown[at].0, new));
         if !kept {
             native.remove_row(screen, at)?;
             shown.remove(at);
+            changed = true;
         }
     }
     for new in &fields {
@@ -1236,6 +1241,7 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
             let row = shown.iter().map(|&(_, row)| row).max().unwrap_or(0) + 1;
             add_field(native, screen, row, new)?;
             shown.push((new.clone(), row));
+            changed = true;
         }
     }
     for (to, new) in fields.iter().enumerate() {
@@ -1244,6 +1250,7 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
             native.move_row(screen, from, to)?;
             let moved = shown.remove(from);
             shown.insert(to, moved);
+            changed = true;
         }
     }
     for ((old, n), new) in shown.iter_mut().zip(fields) {
@@ -1256,7 +1263,7 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
         }
         *old = new;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Open a live form's fields on the reader, on the field with key `at` (else the first), or the one
