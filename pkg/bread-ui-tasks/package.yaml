@@ -1,0 +1,27 @@
+# bread-ui's tasks example as a package for the reader: `breadpkg build` here. cargo-bread (in
+# bread-app's repository) builds the program; the menu and boot steps register and start it.
+package:
+  name: bread-ui-tasks
+  version: "0.1.0-8"
+  arch: armv7-3.2
+  abi: firmware
+  description: bread-ui's tasks example (Rust), with its file picker.
+  maintainer: LibreBraille
+  license: MIT
+  reboot-required: true
+  depends:
+    - bread-app-runtime >= 0.3-5
+    - bread-menuext >= 0.3-2
+  targets: [braille-reader-2.6.0, nls-ereader-3.0.1, nls-ereader-3.1.0]
+
+pipeline:
+  - runs: cargo bread build --manifest-path $workdir/../../Cargo.toml --example tasks -o $srcdir/tasks
+  - uses: install
+    with: {from: $srcdir/tasks, to: /opt/lib/bread-ui-tasks/tasks, mode: "0755"}
+  - uses: menu
+    with:
+      app_id: org.librebraille.bread-ui.tasks
+      name: tasks demo
+      exec: /opt/bin/bread-app-run /opt/lib/bread-ui-tasks/tasks
+      service: bread_ui_tasks
+  - uses: boot

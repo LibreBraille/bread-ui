@@ -50,7 +50,7 @@ fn main() -> bread_app::Result<()> {
         Some("--probe") => std::process::exit(if App::probe() { 0 } else { 3 }),
         _ => {}
     }
-    // From its menu row (a package from `cargo bread package`), or NAME ACTIVITY SERVICE.
+    // From its menu row (bread-menu's launcher passes its name and D-Bus name), or NAME ACTIVITY SERVICE.
     let arg = |i: usize, default: &str| args.get(i).cloned().unwrap_or_else(|| default.into());
     let options = Options::from_env().unwrap_or_else(|| Options { name: arg(1, "com.humanware.app.terminal"),
         activity: arg(2, "1").parse().unwrap_or(1), service: arg(3, "com.humanware.app.terminal"), width: None, widgets: false });

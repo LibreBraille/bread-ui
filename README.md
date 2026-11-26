@@ -176,16 +176,17 @@ picker.
 
 ## Building
 
-With bread-app's `cargo bread package`, which builds an app for the reader and packages it with
-its menu row (see bread-app's README):
+The tasks example's package is a breadpkg recipe, `pkg/bread-ui-tasks/package.yaml`:
 
 ```sh
-cargo bread package --example tasks
+cd pkg/bread-ui-tasks && breadpkg build
 ```
 
-It builds std again on nightly for the readers' FPU, which has no NEON and no d16-d31 (Rust's
-prebuilt std uses them, and they stop a program with SIGILL there), and refuses a program that
-still uses them. To build without packaging, see bread-sys's README.
+Its pipeline runs bread-app's `cargo bread build --example tasks`, which builds std again on
+nightly for the readers' FPU, which has no NEON and no d16-d31 (Rust's prebuilt std uses them,
+and they stop a program with SIGILL there), and refuses a program that still uses them. Its
+`menu` and `boot` steps give it its menu row and start it at boot. To build without packaging,
+see bread-sys's README.
 
 bread-app and bread-sys are private LibreBraille repositories fetched over SSH.
 
