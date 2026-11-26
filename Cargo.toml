@@ -8,7 +8,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
-bread-app = { git = "ssh://git@github.com/LibreBraille/bread-app.git" }
+# The form-in-place branch until it is merged: back to main then.
+bread-app = { git = "ssh://git@github.com/LibreBraille/bread-app.git", branch = "form-in-place" }
 
 # `cargo bread package --example tasks` (cargo-bread, in bread-app's repository).
 [package.metadata.bread.examples.tasks]
