@@ -13,7 +13,6 @@ struct Fake {
     value_text: String,
     foreground: bool,
     system_next: u32,
-    live_forms: bool,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -29,7 +28,6 @@ impl Native for Fake {
     fn insert_row(&mut self, s: ScreenId, i: usize, _id: u32, l: &str) -> Result<()> { self.log(format!("insert {} {i} {l}", s.0)) }
     fn remove_row(&mut self, s: ScreenId, i: usize) -> Result<()> { self.log(format!("remove {} {i}", s.0)) }
     fn move_row(&mut self, s: ScreenId, from: usize, to: usize) -> Result<()> { self.log(format!("move {} {from} {to}", s.0)) }
-    fn live_forms(&self) -> bool { self.live_forms }
     fn cursor(&mut self, s: ScreenId, i: usize) -> Result<()> { self.log(format!("cursor {} {i}", s.0)) }
     fn can_back(&mut self, s: ScreenId, c: bool) -> Result<()> { self.log(format!("canback {} {c}", s.0)) }
     fn add_toggle(&mut self, s: ScreenId, _id: u32, l: &str, on: bool) -> Result<()> { self.log(format!("toggle {} {l} {on}", s.0)) }
@@ -862,59 +860,12 @@ fn a_live_form_reports_each_change_as_it_happens() {
 }
 
 #[test]
-fn a_live_form_sets_what_the_app_changes_and_puts_back_what_it_refuses() {
+fn a_live_form_is_changed_in_place_and_puts_back_what_the_app_refuses() {
     let (mut s, mut f, mut ui, form) = open_settings(Settings { refuse_dark: true, ..Default::default() }, None);
     f.take();
     s.size = 1;
     ui.refresh(&mut f, &mut s).unwrap();
     assert_eq!(f.take(), [format!("setchoice {form} 1")]);
-    // A line the app rewrites is never set in place (the reader refuses it mid-edit): a fresh
-    // form holds it.
-    s.name = "cy".into();
-    ui.refresh(&mut f, &mut s).unwrap();
-    let calls = f.take();
-    let form = id_of(&calls, "form ");
-    assert!(calls.contains(&format!("text {form} name=cy")) && !calls.iter().any(|c| c.starts_with("settext")), "{calls:?}");
-    // Refused: the check is put back, and the fields change (a refusal line), so a fresh form
-    // takes the old one's place, on the field in hand.
-    ui.event(&mut f, &mut s, Event::Focused { screen: ScreenId(form), id: 3, index: Some(2) }).unwrap();
-    f.toggles.insert(3, true);
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 3 }).unwrap();
-    let calls = f.take();
-    let fresh = id_of(&calls, "form ");
-    assert!(fresh > form);
-    assert_eq!(calls, [format!("pop {form}"), format!("form {fresh} settings"), format!("status {fresh} no dark mode"), format!("text {fresh} name=cy"),
-                       format!("choice {fresh} size s/l 1"), format!("toggle {fresh} dark false"), format!("cursor {fresh} 3")]);
-    // Events go on from the fresh form; the old one's are no longer its. Speech for after the
-    // swap waits for the reader to show the fresh form.
-    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.extra = true; ui.say_after("one more"); })).unwrap();
-    let calls = f.take();
-    assert!(!calls.iter().any(|c| c.starts_with("sayafter")), "{calls:?}");
-    let timers = ui.take_timers();
-    assert_eq!(timers.len(), 1);
-    let (_, run) = timers.into_iter().next().unwrap();
-    ui.timer(&mut f, &mut s, run).unwrap();
-    assert_eq!(f.take(), ["sayafter one more"]);
-    s.extra = false;
-    ui.refresh(&mut f, &mut s).unwrap();
-    let fresh = id_of(&f.take(), "form ");
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 3 }).unwrap();
-    assert_eq!(s.log.len(), 2);
-    s.refusal = Some("still no".into());
-    ui.refresh(&mut f, &mut s).unwrap();
-    assert_eq!(f.take(), [format!("setstatus {fresh} still no false")]);
-    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(fresh), id: 0, value: 1 }).unwrap();
-    assert_eq!(s.log.last().unwrap(), "saved");
-    s.name = "dee".into();
-    ui.refresh(&mut f, &mut s).unwrap();
-    assert!(f.take().is_empty(), "answered: closed");
-}
-
-#[test]
-fn a_live_form_on_runtime_0_3_5_is_changed_in_place() {
-    let (mut s, mut f, mut ui, form) = open_settings(Settings { refuse_dark: true, ..Default::default() }, None);
-    f.live_forms = true;
-    f.take();
     // A line is set in place: the runtime keeps what is being typed.
     s.name = "cy".into();
     ui.refresh(&mut f, &mut s).unwrap();
@@ -924,15 +875,15 @@ fn a_live_form_on_runtime_0_3_5_is_changed_in_place() {
     f.toggles.insert(3, true);
     ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 3 }).unwrap();
     assert_eq!(f.take(), [format!("status {form} no dark mode"), format!("move {form} 3 0"), format!("settoggle {form} false")]);
-    // A field added: speech waits for the reader to apply it, as after a swap.
+    // A field added: speech waits for the reader to apply it.
     ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.extra = true; ui.say_after("one more"); })).unwrap();
     assert_eq!(f.take(), [format!("text {form} extra=")]);
     let (_, run) = ui.take_timers().into_iter().next().expect("waits");
     ui.timer(&mut f, &mut s, run).unwrap();
     assert_eq!(f.take(), ["sayafter one more"]);
     // Only a value set: said straight away.
-    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.size = 1; ui.say_after("large"); })).unwrap();
-    assert_eq!(f.take(), [format!("setchoice {form} 1"), "sayafter large".to_string()]);
+    ui.timer(&mut f, &mut s, Box::new(|s: &mut Settings, ui: &mut Ctx<Settings>| { s.size = 0; ui.say_after("small"); })).unwrap();
+    assert_eq!(f.take(), [format!("setchoice {form} 0"), "sayafter small".to_string()]);
     s.refusal = None;
     ui.refresh(&mut f, &mut s).unwrap();
     assert_eq!(f.take(), [format!("remove {form} 0")]);
@@ -941,28 +892,11 @@ fn a_live_form_on_runtime_0_3_5_is_changed_in_place() {
     ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 5 }).unwrap();
     assert_eq!(s.log.last().unwrap(), r#"Line { key: "extra", value: "x" }"#);
     assert_eq!(f.take(), [format!("settext {form} ")], "not kept by the app: put back");
-}
-
-#[test]
-fn a_live_form_swapped_after_a_line_opens_where_the_reader_moved_on_to() {
-    let (mut s, mut f, mut ui, form) = open_settings(Settings::default(), None);
-    f.take();
-    // The name is taken, and the fields change (an extra line) before the reader's move to the
-    // next field is told: the fresh form is on the field after the line.
-    f.texts.insert(1, "eve".into());
-    s.extra = true;
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 1 }).unwrap();
-    let calls = f.take();
-    let fresh = id_of(&calls, "form ");
-    assert_eq!(calls.last().unwrap(), &format!("cursor {fresh} 1"), "{calls:?}");
-    // The last field stays in hand: the cursor cannot reach the confirm row.
-    ui.event(&mut f, &mut s, Event::Focused { screen: ScreenId(fresh), id: 4, index: Some(3) }).unwrap();
-    f.texts.insert(4, "x".into());
-    s.refusal = Some("refused".into());
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(fresh), id: 4 }).unwrap();
-    let calls = f.take();
-    let third = id_of(&calls, "form ");
-    assert_eq!(calls.last().unwrap(), &format!("cursor {third} 4"), "{calls:?}");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(form), id: 0, value: 1 }).unwrap();
+    assert_eq!(s.log.last().unwrap(), "saved");
+    s.name = "dee".into();
+    ui.refresh(&mut f, &mut s).unwrap();
+    assert!(f.take().is_empty(), "answered: closed");
 }
 
 #[test]
@@ -1006,7 +940,7 @@ fn a_live_form_is_cancelled_by_exit_or_the_screen_under_it() {
 }
 
 #[test]
-fn a_live_form_offers_a_fields_actions_on_the_menu_key_and_waits_to_swap_under_them() {
+fn a_live_form_offers_a_fields_actions_on_the_menu_key_and_changes_under_them() {
     let (mut s, mut f, mut ui, form) = open_settings(Settings::default(), None);
     f.take();
     ui.event(&mut f, &mut s, Event::Menu { screen: ScreenId(form), id: 2, index: Some(1) }).unwrap();
@@ -1015,11 +949,10 @@ fn a_live_form_offers_a_fields_actions_on_the_menu_key_and_waits_to_swap_under_t
     assert_eq!(calls, [format!("askchoice {menu} clear size 0")]);
     s.extra = true;
     ui.refresh(&mut f, &mut s).unwrap();
-    assert!(f.take().is_empty(), "not swapped while its menu is open over it");
+    assert_eq!(f.take(), [format!("text {form} extra=")], "changed while its menu is open over it");
     ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(menu), id: 0, value: 0 }).unwrap();
     assert_eq!(s.log, ["clear"]);
-    let calls = f.take();
-    assert_eq!(calls[0], format!("pop {form}"), "then swapped: {calls:?}");
+    assert!(!f.take().iter().any(|c| c.starts_with("pop") || c.starts_with("form")), "the same form");
 }
 
 #[test]

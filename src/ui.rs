@@ -129,9 +129,9 @@ impl<A> Screen<A> for ListScreen<A> {
 /// A form whose fields the app keeps while it is open ([`Ctx::live_form`]): the firmware's own
 /// form, worked by the person as any, with what they do told as it happens ([`FormChange`]).
 /// `fields` is read again after everything that happens while it is open, and the reader is
-/// brought in line with it: choices, checks and lines to read are set in place, and when the
-/// fields themselves change (one added, removed, relabelled, a choice's options) or the app
-/// rewrites a line's text, a fresh form takes its place, on the field in hand. A value the app does not take (its fields still hold the old one) is put back, and a
+/// brought in line with it on the same form: values set (a line being typed in keeps what was
+/// typed), fields removed, added and moved, the reader staying on its field. A value the app does
+/// not take (its fields still hold the old one) is put back, and a
 /// refusal is a [`Field::Text`] line, so it stays on the form. The confirm row and the cancel row
 /// (or Exit) close it, as the firmware does: the app opens another to go on asking.
 pub struct LiveForm<A> {
@@ -441,8 +441,9 @@ impl Shown {
 
 const EMPTY_KEY: &str = "\0empty";
 const LOADING: &str = "Mess_Loading";
-/// How long speech for after a fresh form waits for the reader to show it (past the next poll).
-const SWAPPED_SPEECH: Duration = Duration::from_millis(100);
+/// How long speech for after a live form opens or changes shape waits for the reader to apply it
+/// (past the next poll).
+const FORM_SPEECH: Duration = Duration::from_millis(100);
 /// How long a list waits for the next letter of a row's start.
 const TYPE_AHEAD: Duration = Duration::from_secs(1);
 
@@ -483,10 +484,9 @@ enum Dialog<A> {
     Passive,
 }
 
-/// A live form open on the reader: its fields as last shown, each with its widget id, the key of
-/// the field in hand, and whether the reader has moved on from it (a line confirmed moves to the
-/// next field, which is told after the line is).
-struct Live<A> { key: FormKey, form: LiveForm<A>, shown: Vec<(Field, u32)>, in_hand: Option<String>, moved_on: bool }
+/// A live form open on the reader: its fields as last shown, each with its widget id, and the key
+/// of the field in hand.
+struct Live<A> { key: FormKey, form: LiveForm<A>, shown: Vec<(Field, u32)>, in_hand: Option<String> }
 
 /// The app's screens. [`crate::run`] drives it; tests drive it with a fake [`Native`].
 pub struct Ui<A> {
@@ -876,11 +876,11 @@ impl<A: 'static> Ui<A> {
         }
         if let Some(i) = self.stack.len().checked_sub(1) { self.show(native, app, i)?; }
         let after = std::mem::take(&mut self.after_sync);
-        let swapped = self.sync_forms(native, app)?;
-        if (swapped || std::mem::take(&mut self.form_opened)) && !after.is_empty() {
-            // A live form opened, put in another's place or reshaped speaks or draws its field when
-            // the reader applies it, at the next poll: what is to be said after it waits for that.
-            self.timers.push((SWAPPED_SPEECH, Box::new(move |_: &mut A, ui: &mut Ctx<A>| for text in after { ui.say_after(text); })));
+        let reshaped = self.sync_forms(native, app)?;
+        if (reshaped || std::mem::take(&mut self.form_opened)) && !after.is_empty() {
+            // A live form opened or reshaped speaks or draws its field when the reader applies it,
+            // at the next poll, which would cut off speech given now: it waits for that.
+            self.timers.push((FORM_SPEECH, Box::new(move |_: &mut A, ui: &mut Ctx<A>| for text in after { ui.say_after(text); })));
         } else {
             for text in after { native.speak_after(&text)?; }
         }
@@ -915,13 +915,11 @@ impl<A: 'static> Ui<A> {
         let change = if let Event::Focused { .. } = event {
             if live.in_hand.as_deref() == Some(key.as_str()) { return Ok(()); }
             live.in_hand = Some(key.clone());
-            live.moved_on = false;
             FormChange::Focus { key }
         } else {
             match field {
                 Field::Line { value, .. } => {
                     *value = native.text(screen, id)?;
-                    live.moved_on = true;
                     FormChange::Line { key, value: value.clone() }
                 }
                 Field::Choice { selected, .. } => { *selected = native.choice(screen, id)?; FormChange::Choice { key, index: *selected } }
@@ -933,18 +931,15 @@ impl<A: 'static> Ui<A> {
         Ok(())
     }
 
-    /// Bring every live form in line with its fields: changed in place where the runtime can
-    /// (0.3-5); before that, values set in place, or a fresh form in its place when the fields
-    /// themselves changed (only while nothing is open over it, which taking it off the reader would
-    /// close too). One that no longer stands is closed. Whether one was put in another's place or
-    /// had its fields changed in place.
+    /// Bring every live form in line with its fields, on the form that shows: fields gone
+    /// removed, new ones added and moved into place, values set where the app changed them. One
+    /// that no longer stands is closed. Whether any had its fields (not only values) changed.
     fn sync_forms(&mut self, native: &mut dyn Native, app: &mut A) -> Result<bool> {
-        let mut swapped = false;
+        let mut reshaped = false;
         let mut ids: Vec<u32> = self.dialogs.iter().filter(|(_, d)| matches!(d, Dialog::Live(_))).map(|(&id, _)| id).collect();
         ids.sort_unstable();
         for id in ids {
             let screen = ScreenId(id);
-            let on_top = self.dialogs.keys().all(|&other| other <= id);
             let Some(Dialog::Live(live)) = self.dialogs.get_mut(&id) else { continue };
             if !live.form.stands.as_ref().is_none_or(|stands| stands(app)) {
                 self.take_dialog(id);
@@ -952,45 +947,9 @@ impl<A: 'static> Ui<A> {
                 continue;
             }
             let fields = (live.form.fields)(app);
-            if native.live_forms() {
-                // Fields added, removed or moved redraw the reader's line when the runtime applies
-                // them, which would cut off speech given now: it waits, as after a swap.
-                swapped |= reshape(native, screen, &mut live.shown, fields)?;
-                live.moved_on = false;
-                continue;
-            }
-            // Before runtime 0.3-5, a line's text is never set in place: the reader refuses it while the line is being
-            // edited (as it is again when the form comes back from a menu over it), and that
-            // refusal comes from the next poll, which stops the app. A fresh form holds it instead.
-            let lines_kept = live.shown.iter().zip(&fields).all(|((old, _), new)| match (old, new) {
-                (Field::Line { value: a, .. }, Field::Line { value: b, .. }) => a == b,
-                _ => true,
-            });
-            if same_fields(&live.shown, &fields) && lines_kept {
-                for ((old, n), new) in live.shown.iter_mut().zip(fields) {
-                    match (&*old, &new) {
-                        (Field::Choice { selected: a, .. }, Field::Choice { selected: b, .. }) if a != b => native.set_choice(screen, *n, *b)?,
-                        (Field::Check { checked: a, .. }, Field::Check { checked: b, .. }) if a != b => native.set_toggle(screen, *n, *b)?,
-                        (Field::Text { value: a, .. }, Field::Text { value: b, .. }) if a != b => native.set_status(screen, *n, b, false)?,
-                        _ => {}
-                    }
-                    *old = new;
-                }
-            } else if on_top {
-                let depth = self.dialog_depth.get(&id).copied();
-                let Some(Dialog::Live(mut live)) = self.take_dialog(id) else { continue };
-                native.pop(screen)?;
-                self.next_screen += 1;
-                let fresh = ScreenId(self.next_screen);
-                let at = live.in_hand.clone();
-                (live.shown, live.in_hand) = open_live(native, fresh, &live.form, fields, at.as_deref(), live.moved_on)?;
-                live.moved_on = false;
-                self.dialogs.insert(fresh.0, Dialog::Live(live));
-                if let Some(depth) = depth { self.dialog_depth.insert(fresh.0, depth); }
-                swapped = true;
-            }
+            reshaped |= reshape(native, screen, &mut live.shown, fields)?;
         }
-        Ok(swapped)
+        Ok(reshaped)
     }
 
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
@@ -1063,8 +1022,8 @@ impl<A: 'static> Ui<A> {
             Op::LiveForm(key, id, form) => {
                 let fields = (form.fields)(app);
                 let at = form.focus.clone();
-                let (shown, in_hand) = open_live(native, id, &form, fields, at.as_deref(), false)?;
-                self.open_dialog(id.0, Dialog::Live(Box::new(Live { key, form, shown, in_hand, moved_on: false })));
+                let (shown, in_hand) = open_live(native, id, &form, fields, at.as_deref())?;
+                self.open_dialog(id.0, Dialog::Live(Box::new(Live { key, form, shown, in_hand })));
                 self.form_opened = true;
             }
             Op::CloseForm(key) => {
@@ -1222,7 +1181,7 @@ fn add_field(native: &mut dyn Native, id: ScreenId, row: u32, field: &Field) -> 
     }
 }
 
-/// Change a showing form's widgets into `fields` in place (runtime 0.3-5): those gone removed, new
+/// Change a showing form's widgets into `fields` in place: those gone removed, new
 /// ones added and moved into place, values set where the app changed them. The reader keeps the
 /// cursor on its field; a line being typed in keeps what was typed (the app's value is what Exit
 /// puts back). Whether its fields changed, not only their values.
@@ -1266,26 +1225,18 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
     Ok(changed)
 }
 
-/// Open a live form's fields on the reader, on the field with key `at` (else the first), or the one
-/// after it when the reader had `moved_on` (the last field stays in hand: the cursor reaches fields
-/// only, not the confirm row): what it shows, and the key of the field in hand.
-fn open_live<A>(native: &mut dyn Native, id: ScreenId, form: &LiveForm<A>, fields: Vec<Field>, at: Option<&str>, moved_on: bool)
-    -> Result<Opened> {
+/// Open a live form's fields on the reader, on the field with key `at` (else the first): what it
+/// shows, and the key of the field in hand.
+fn open_live<A>(native: &mut dyn Native, id: ScreenId, form: &LiveForm<A>, fields: Vec<Field>, at: Option<&str>) -> Result<Opened> {
     match &form.buttons {
         Some((confirm, cancel)) => native.form_with(id, &form.title, confirm, cancel)?,
         None => native.form(id, &form.title)?,
     }
     let shown = add_fields(native, id, fields)?;
-    let index = at.and_then(|key| shown.iter().position(|(field, _)| field.key() == key))
-        .map_or(0, |at| if moved_on { (at + 1).min(shown.len().saturating_sub(1)) } else { at });
+    let index = at.and_then(|key| shown.iter().position(|(field, _)| field.key() == key)).unwrap_or(0);
     if index > 0 { native.cursor(id, index)?; }
     let in_hand = shown.get(index).map(|(field, _)| field.key().to_string());
     Ok((shown, in_hand))
-}
-
-/// Whether a form's fields are the same widgets as before, so only their values need setting.
-fn same_fields(old: &[(Field, u32)], new: &[Field]) -> bool {
-    old.len() == new.len() && old.iter().zip(new).all(|((o, _), n)| same_field(o, n))
 }
 
 /// Whether two fields are the same widget, whatever their values.

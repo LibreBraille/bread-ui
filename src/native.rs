@@ -10,11 +10,8 @@ pub trait Native {
     fn label(&mut self, screen: ScreenId, index: usize, text: &str) -> Result<()>;
     fn insert_row(&mut self, screen: ScreenId, index: usize, id: u32, label: &str) -> Result<()>;
     fn remove_row(&mut self, screen: ScreenId, index: usize) -> Result<()>;
-    /// Move a row or widget, the cursor staying on its row (runtime 0.3-5, [`Native::live_forms`]).
+    /// Move a row or widget, the cursor staying on its row.
     fn move_row(&mut self, screen: ScreenId, from: usize, to: usize) -> Result<()>;
-    /// Whether a form's widgets can be removed and moved while it shows, and a line set while it
-    /// is being edited (runtime 0.3-5).
-    fn live_forms(&self) -> bool { false }
     fn cursor(&mut self, screen: ScreenId, index: usize) -> Result<()>;
     fn can_back(&mut self, screen: ScreenId, can_back: bool) -> Result<()>;
     fn add_toggle(&mut self, screen: ScreenId, id: u32, label: &str, on: bool) -> Result<()>;
@@ -82,7 +79,6 @@ impl Native for App {
     fn insert_row(&mut self, screen: ScreenId, index: usize, id: u32, label: &str) -> Result<()> { App::insert_row(self, screen, index, Row::new(id, label)) }
     fn remove_row(&mut self, screen: ScreenId, index: usize) -> Result<()> { App::remove_row(self, screen, index) }
     fn move_row(&mut self, screen: ScreenId, from: usize, to: usize) -> Result<()> { App::move_row(self, screen, from, to) }
-    fn live_forms(&self) -> bool { App::live_forms() }
     fn cursor(&mut self, screen: ScreenId, index: usize) -> Result<()> { App::cursor(self, screen, index) }
     fn can_back(&mut self, screen: ScreenId, can_back: bool) -> Result<()> { App::can_back(self, screen, can_back) }
     fn add_toggle(&mut self, screen: ScreenId, id: u32, label: &str, on: bool) -> Result<()> { App::add_toggle(self, screen, id, label, text::ON, text::OFF, on) }
