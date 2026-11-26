@@ -923,6 +923,21 @@ fn a_live_form_swapped_after_a_line_opens_where_the_reader_moved_on_to() {
 }
 
 #[test]
+fn speech_for_after_a_live_form_opens_waits_for_the_reader_to_show_it() {
+    let (mut s, mut f) = (Settings { open: true, ..Default::default() }, Fake::default());
+    let mut ui = Ui::new();
+    ui.start(&mut f, &mut s, Blank).unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut Settings, ui: &mut Ctx<Settings>| {
+        ui.live_form(settings_form());
+        ui.say_after("refused before");
+    })).unwrap();
+    assert!(!f.take().iter().any(|c| c.starts_with("sayafter")));
+    let (_, run) = ui.take_timers().into_iter().next().expect("waits");
+    ui.timer(&mut f, &mut s, run).unwrap();
+    assert_eq!(f.take(), ["sayafter refused before"]);
+}
+
+#[test]
 fn a_live_form_opens_on_its_focus_and_closes_when_it_no_longer_stands() {
     let (mut s, mut f, mut ui, form) = open_settings(Settings::default(), Some("dark"));
     assert_eq!(f.take().last().unwrap(), &format!("cursor {form} 2"));

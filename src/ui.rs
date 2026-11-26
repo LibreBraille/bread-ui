@@ -506,6 +506,8 @@ pub struct Ui<A> {
     foreground: bool,
     /// Speech for after the screens are brought up to date ([`Ctx::say_after`]).
     after_sync: Vec<String>,
+    /// Whether a live form was opened since the screens were last brought up to date.
+    form_opened: bool,
     /// System dialogs: the reader's id for each asked, and what waits on its answer.
     system_ids: HashMap<u64, u32>,
     system_done: HashMap<u32, Once<A, Option<bool>>>,
@@ -518,7 +520,7 @@ impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
 impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
         Ui { stack: Vec::new(), dialogs: HashMap::new(), dialog_depth: HashMap::new(), abandoned: Vec::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
-             sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new(),
+             sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new(), form_opened: false,
              system_ids: HashMap::new(), system_done: HashMap::new() }
     }
     /// Whether a callback asked to stop.
@@ -874,9 +876,10 @@ impl<A: 'static> Ui<A> {
         }
         if let Some(i) = self.stack.len().checked_sub(1) { self.show(native, app, i)?; }
         let after = std::mem::take(&mut self.after_sync);
-        if self.sync_forms(native, app)? && !after.is_empty() {
-            // A fresh form speaks its field when the reader shows it, at the next poll: what is to
-            // be said after it waits for that.
+        let swapped = self.sync_forms(native, app)?;
+        if (swapped || std::mem::take(&mut self.form_opened)) && !after.is_empty() {
+            // A live form opened or put in another's place speaks its field when the reader shows
+            // it, at the next poll: what is to be said after it waits for that.
             self.timers.push((SWAPPED_SPEECH, Box::new(move |_: &mut A, ui: &mut Ctx<A>| for text in after { ui.say_after(text); })));
         } else {
             for text in after { native.speak_after(&text)?; }
@@ -1048,6 +1051,7 @@ impl<A: 'static> Ui<A> {
                 let at = form.focus.clone();
                 let (shown, in_hand) = open_live(native, id, &form, fields, at.as_deref(), false)?;
                 self.open_dialog(id.0, Dialog::Live(Box::new(Live { key, form, shown, in_hand, moved_on: false })));
+                self.form_opened = true;
             }
             Op::CloseForm(key) => {
                 if let Some(id) = self.live_id(key) {
