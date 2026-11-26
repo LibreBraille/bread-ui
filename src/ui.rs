@@ -1,5 +1,5 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
-use crate::item::{Action, Feedback, Field, Fold, FormValues, Item, Kind, MenuItem, Notice, Surface, View};
+use crate::item::{Action, Feedback, Field, Fold, FormChange, FormValues, Item, Kind, MenuItem, Notice, Surface, View};
 use crate::key::Key;
 use crate::native::Native;
 use crate::picker::Picker;
@@ -126,6 +126,64 @@ impl<A> Screen<A> for ListScreen<A> {
     fn moved(&mut self, app: &mut A, ui: &mut Ctx<A>, key: Option<&str>) { if let Some(run) = &mut self.on_move { run(app, ui, key); } }
 }
 
+/// A form whose fields the app keeps while it is open ([`Ctx::live_form`]): the firmware's own
+/// form, worked by the person as any, with what they do told as it happens ([`FormChange`]).
+/// `fields` is read again after everything that happens while it is open, and the reader is
+/// brought in line with it: values are set in place, and when the fields themselves change (one
+/// added, removed, relabelled, a choice's options) a fresh form takes its place, on the field in
+/// hand. A value the app does not take (its fields still hold the old one) is put back, and a
+/// refusal is a [`Field::Text`] line, so it stays on the form. The confirm row and the cancel row
+/// (or Exit) close it, as the firmware does: the app opens another to go on asking.
+pub struct LiveForm<A> {
+    title: String,
+    buttons: Option<(String, String)>,
+    fields: Fields<A>,
+    changed: Option<Hook<A, FormChange>>,
+    confirmed: Option<Once<A, ()>>,
+    cancelled: Option<Once<A, ()>>,
+    stands: Option<Test<A>>,
+    actions: Option<FieldActions<A>>,
+    focus: Option<String>,
+}
+type FieldActions<A> = Box<dyn Fn(&A, &str) -> Vec<Action<A>>>;
+type Fields<A> = Box<dyn Fn(&A) -> Vec<Field>>;
+/// A live form's fields as shown, each with its widget id, and the key of the field in hand.
+type Opened = (Vec<(Field, u32)>, Option<String>);
+impl<A> LiveForm<A> {
+    /// `title` is the form's silent name; `fields` its fields now.
+    pub fn new(title: impl Into<String>, fields: impl Fn(&A) -> Vec<Field> + 'static) -> Self {
+        LiveForm { title: title.into(), buttons: None, fields: Box::new(fields), changed: None, confirmed: None, cancelled: None,
+                   stands: None, actions: None, focus: None }
+    }
+    /// What its confirm and cancel rows say (the firmware's OK and Cancel by default).
+    pub fn buttons(mut self, confirm: impl Into<String>, cancel: impl Into<String>) -> Self {
+        self.buttons = Some((confirm.into(), cancel.into())); self
+    }
+    /// Told what the person does, as it happens.
+    pub fn on_change(mut self, run: impl FnMut(&mut A, &mut Ctx<A>, FormChange) + 'static) -> Self { self.changed = Some(Box::new(run)); self }
+    /// The confirm row: the form closes.
+    pub fn on_confirm(mut self, run: impl FnOnce(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.confirmed = Some(Box::new(move |app, ui, ()| run(app, ui))); self
+    }
+    /// The cancel row or Exit, or the screen under it closing: the form closes. Values the person
+    /// changed were told as they changed, and are the app's to undo.
+    pub fn on_cancel(mut self, run: impl FnOnce(&mut A, &mut Ctx<A>) + 'static) -> Self {
+        self.cancelled = Some(Box::new(move |app, ui, ()| run(app, ui))); self
+    }
+    /// Whether it still stands: one that does not is closed, and told nothing.
+    pub fn stands(mut self, stands: impl Fn(&A) -> bool + 'static) -> Self { self.stands = Some(Box::new(stands)); self }
+    /// The actions of the field with a key, on the menu key's menu. A reader reports the menu key
+    /// on a form from bread-app-runtime 0.3-5; before that they are not offered.
+    pub fn actions(mut self, actions: impl Fn(&A, &str) -> Vec<Action<A>> + 'static) -> Self { self.actions = Some(Box::new(actions)); self }
+    /// Open on the field with `key` instead of the first. A form opening on a line starts editing
+    /// it, as the firmware's forms do.
+    pub fn focus(mut self, key: impl Into<String>) -> Self { self.focus = Some(key.into()); self }
+}
+
+/// A live form, as [`Ctx::live_form`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FormKey(u64);
+
 /// A screen on the stack, as [`Ctx::push`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScreenKey(u64);
@@ -183,6 +241,8 @@ enum Op<A> {
     Choose(ScreenId, Vec<String>, usize, Once<A, Option<usize>>),
     Line(ScreenId, String, String, bool, Once<A, Option<String>>),
     Form(ScreenId, String, Vec<Field>, Once<A, Option<FormValues>>),
+    LiveForm(FormKey, ScreenId, LiveForm<A>),
+    CloseForm(FormKey),
     Menu(ScreenId, Vec<MenuItem<A>>, Option<Once<A, ()>>),
     Document(ScreenId, String),
     Message(ScreenId, String, Option<Duration>),
@@ -308,6 +368,16 @@ impl<A> Ctx<A> {
         let id = self.screen_id();
         self.ops.push(Op::Form(id, title.into(), fields, Box::new(done)));
     }
+    /// A form whose fields the app keeps while it is open ([`LiveForm`]).
+    pub fn live_form(&mut self, form: LiveForm<A>) -> FormKey {
+        self.next_key += 1;
+        let key = FormKey(self.next_key);
+        let id = self.screen_id();
+        self.ops.push(Op::LiveForm(key, id, form));
+        key
+    }
+    /// Close a live form, telling it nothing.
+    pub fn close_form(&mut self, key: FormKey) { self.ops.push(Op::CloseForm(key)); }
     /// A menu of `items` (submenus open their own level; Exit goes up one); `cancelled` runs
     /// when Exit leaves its first level.
     pub fn menu(&mut self, items: Vec<MenuItem<A>>, cancelled: Option<Once<A, ()>>) {
@@ -371,6 +441,8 @@ impl Shown {
 
 const EMPTY_KEY: &str = "\0empty";
 const LOADING: &str = "Mess_Loading";
+/// How long speech for after a fresh form waits for the reader to show it (past the next poll).
+const SWAPPED_SPEECH: Duration = Duration::from_millis(100);
 /// How long a list waits for the next letter of a row's start.
 const TYPE_AHEAD: Duration = Duration::from_secs(1);
 
@@ -404,11 +476,17 @@ enum Dialog<A> {
     Choose(Once<A, Option<usize>>),
     Line(bool, Once<A, Option<String>>),
     Form(Vec<(Field, u32)>, Once<A, Option<FormValues>>),
+    Live(Box<Live<A>>),
     Menu { levels: Vec<(Vec<MenuItem<A>>, usize)>, cancelled: Option<Once<A, ()>> },
     Actions(Vec<Action<A>>),
     Wait(Option<Once<A, ()>>),
     Passive,
 }
+
+/// A live form open on the reader: its fields as last shown, each with its widget id, the key of
+/// the field in hand, and whether the reader has moved on from it (a line confirmed moves to the
+/// next field, which is told after the line is).
+struct Live<A> { key: FormKey, form: LiveForm<A>, shown: Vec<(Field, u32)>, in_hand: Option<String>, moved_on: bool }
 
 /// The app's screens. [`crate::run`] drives it; tests drive it with a fake [`Native`].
 pub struct Ui<A> {
@@ -493,6 +571,12 @@ impl<A: 'static> Ui<A> {
     /// A widget screen's event.
     pub fn event(&mut self, native: &mut dyn Native, app: &mut A, event: Event) -> Result<()> {
         let mut ctx = self.ctx(None);
+        if let Event::Activated { screen, .. } | Event::Focused { screen, .. } | Event::Menu { screen, .. } = event {
+            if matches!(self.dialogs.get(&screen.0), Some(Dialog::Live(_))) {
+                self.live_event(native, app, &mut ctx, event)?;
+                return self.settle(native, app, ctx);
+            }
+        }
         match event {
             Event::Activated { screen, id } => self.activated(native, app, &mut ctx, screen, id)?,
             Event::Focused { screen, id, .. } => {
@@ -673,6 +757,10 @@ impl<A: 'static> Ui<A> {
                 let values = if value == 1 { Some(read_form(native, screen, &fields)?) } else { None };
                 done(app, ctx, values);
             }
+            Dialog::Live(mut live) => {
+                let done = if value == 1 { live.form.confirmed.take() } else { live.form.cancelled.take() };
+                if let Some(done) = done { done(app, ctx, ()); }
+            }
             Dialog::Actions(actions) => {
                 if let Some(action) = usize::try_from(value).ok().and_then(|i| actions.get(i)) { (action.run.clone())(app, ctx); }
             }
@@ -714,6 +802,7 @@ impl<A: 'static> Ui<A> {
             Dialog::Choose(done) => done(app, ctx, None),
             Dialog::Line(_, done) => done(app, ctx, None),
             Dialog::Form(_, done) => done(app, ctx, None),
+            Dialog::Live(mut live) => { if let Some(done) = live.form.cancelled.take() { done(app, ctx, ()); } }
             Dialog::Menu { cancelled: Some(cancelled), .. } | Dialog::Wait(Some(cancelled)) => cancelled(app, ctx, ()),
             Dialog::Menu { .. } | Dialog::Actions(_) | Dialog::Wait(None) | Dialog::Passive => {}
         }
@@ -730,6 +819,7 @@ impl<A: 'static> Ui<A> {
                 done(app, ctx, text);
             }
             Dialog::Form(_, done) => done(app, ctx, None),
+            Dialog::Live(mut live) => { if let Some(done) = live.form.cancelled.take() { done(app, ctx, ()); } }
             Dialog::Menu { mut levels, cancelled } => {
                 levels.pop();
                 if levels.is_empty() { if let Some(cancelled) = cancelled { cancelled(app, ctx, ()); } }
@@ -783,8 +873,107 @@ impl<A: 'static> Ui<A> {
             break;
         }
         if let Some(i) = self.stack.len().checked_sub(1) { self.show(native, app, i)?; }
-        for text in std::mem::take(&mut self.after_sync) { native.speak_after(&text)?; }
+        let after = std::mem::take(&mut self.after_sync);
+        if self.sync_forms(native, app)? && !after.is_empty() {
+            // A fresh form speaks its field when the reader shows it, at the next poll: what is to
+            // be said after it waits for that.
+            self.timers.push((SWAPPED_SPEECH, Box::new(move |_: &mut A, ui: &mut Ctx<A>| for text in after { ui.say_after(text); })));
+        } else {
+            for text in after { native.speak_after(&text)?; }
+        }
         Ok(())
+    }
+
+    fn live_id(&self, key: FormKey) -> Option<u32> {
+        self.dialogs.iter().find_map(|(&id, dialog)| matches!(dialog, Dialog::Live(live) if live.key == key).then_some(id))
+    }
+
+    /// What the person did on a live form: a field changed (its widget's value is what the reader
+    /// now shows), the field in hand moved, or the menu key on a field.
+    fn live_event(&mut self, native: &mut dyn Native, app: &mut A, ctx: &mut Ctx<A>, event: Event) -> Result<()> {
+        let (screen, id, menu) = match event {
+            Event::Activated { screen, id } | Event::Focused { screen, id, .. } => (screen, id, false),
+            Event::Menu { screen, id, .. } => (screen, id, true),
+            _ => return Ok(()),
+        };
+        let Some(Dialog::Live(live)) = self.dialogs.get_mut(&screen.0) else { return Ok(()) };
+        let Some(field) = live.shown.iter_mut().find(|(_, n)| *n == id).map(|(field, _)| field) else { return Ok(()) };
+        let key = field.key().to_string();
+        if menu {
+            let actions: Vec<Action<A>> = live.form.actions.as_ref().map(|actions| actions(app, &key)).unwrap_or_default()
+                .into_iter().filter(|a| !a.name.is_empty()).collect();
+            if actions.is_empty() { return Ok(()); }
+            let menu = ctx.screen_id();
+            let names: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
+            native.ask_choice(menu, &names, 0)?;
+            self.open_dialog(menu.0, Dialog::Actions(actions));
+            return Ok(());
+        }
+        let change = if let Event::Focused { .. } = event {
+            if live.in_hand.as_deref() == Some(key.as_str()) { return Ok(()); }
+            live.in_hand = Some(key.clone());
+            live.moved_on = false;
+            FormChange::Focus { key }
+        } else {
+            match field {
+                Field::Line { value, .. } => {
+                    *value = native.text(screen, id)?;
+                    live.moved_on = true;
+                    FormChange::Line { key, value: value.clone() }
+                }
+                Field::Choice { selected, .. } => { *selected = native.choice(screen, id)?; FormChange::Choice { key, index: *selected } }
+                Field::Check { checked, .. } => { *checked = native.toggle(screen, id)?; FormChange::Check { key, checked: *checked } }
+                Field::Text { .. } => return Ok(()),
+            }
+        };
+        if let Some(changed) = &mut live.form.changed { changed(app, ctx, change); }
+        Ok(())
+    }
+
+    /// Bring every live form in line with its fields: values set in place, or a fresh form in its
+    /// place when the fields themselves changed (only while nothing is open over it, which taking
+    /// it off the reader would close too). One that no longer stands is closed. Whether one was
+    /// put in another's place.
+    fn sync_forms(&mut self, native: &mut dyn Native, app: &mut A) -> Result<bool> {
+        let mut swapped = false;
+        let mut ids: Vec<u32> = self.dialogs.iter().filter(|(_, d)| matches!(d, Dialog::Live(_))).map(|(&id, _)| id).collect();
+        ids.sort_unstable();
+        for id in ids {
+            let screen = ScreenId(id);
+            let on_top = self.dialogs.keys().all(|&other| other <= id);
+            let Some(Dialog::Live(live)) = self.dialogs.get_mut(&id) else { continue };
+            if !live.form.stands.as_ref().is_none_or(|stands| stands(app)) {
+                self.take_dialog(id);
+                native.pop(screen)?;
+                continue;
+            }
+            let fields = (live.form.fields)(app);
+            if same_fields(&live.shown, &fields) {
+                for ((old, n), new) in live.shown.iter_mut().zip(fields) {
+                    match (&*old, &new) {
+                        (Field::Line { value: a, .. }, Field::Line { value: b, .. }) if a != b => native.set_text(screen, *n, b)?,
+                        (Field::Choice { selected: a, .. }, Field::Choice { selected: b, .. }) if a != b => native.set_choice(screen, *n, *b)?,
+                        (Field::Check { checked: a, .. }, Field::Check { checked: b, .. }) if a != b => native.set_toggle(screen, *n, *b)?,
+                        (Field::Text { value: a, .. }, Field::Text { value: b, .. }) if a != b => native.set_status(screen, *n, b, false)?,
+                        _ => {}
+                    }
+                    *old = new;
+                }
+            } else if on_top {
+                let depth = self.dialog_depth.get(&id).copied();
+                let Some(Dialog::Live(mut live)) = self.take_dialog(id) else { continue };
+                native.pop(screen)?;
+                self.next_screen += 1;
+                let fresh = ScreenId(self.next_screen);
+                let at = live.in_hand.clone();
+                (live.shown, live.in_hand) = open_live(native, fresh, &live.form, fields, at.as_deref(), live.moved_on)?;
+                live.moved_on = false;
+                self.dialogs.insert(fresh.0, Dialog::Live(live));
+                if let Some(depth) = depth { self.dialog_depth.insert(fresh.0, depth); }
+                swapped = true;
+            }
+        }
+        Ok(swapped)
     }
 
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
@@ -851,21 +1040,20 @@ impl<A: 'static> Ui<A> {
             }
             Op::Form(id, title, fields, done) => {
                 native.form(id, &title)?;
-                let mut ids = Vec::new();
-                for (n, field) in fields.into_iter().enumerate() {
-                    let row = n as u32 + 1;
-                    match &field {
-                        Field::Line { label, value, flags, .. } => native.add_text(id, row, label, value, *flags)?,
-                        Field::Choice { label, options, selected, .. } => {
-                            let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                            native.add_choice(id, row, label, &options, *selected)?;
-                        }
-                        Field::Check { label, checked, .. } => native.add_toggle(id, row, label, *checked)?,
-                        Field::Text { value, .. } => native.add_status(id, row, value)?,
-                    }
-                    ids.push((field, row));
-                }
+                let ids = add_fields(native, id, fields)?;
                 self.open_dialog(id.0, Dialog::Form(ids, done));
+            }
+            Op::LiveForm(key, id, form) => {
+                let fields = (form.fields)(app);
+                let at = form.focus.clone();
+                let (shown, in_hand) = open_live(native, id, &form, fields, at.as_deref(), false)?;
+                self.open_dialog(id.0, Dialog::Live(Box::new(Live { key, form, shown, in_hand, moved_on: false })));
+            }
+            Op::CloseForm(key) => {
+                if let Some(id) = self.live_id(key) {
+                    self.take_dialog(id);
+                    native.pop(ScreenId(id))?;
+                }
             }
             Op::Menu(id, items, cancelled) => {
                 let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
@@ -991,6 +1179,53 @@ fn present(native: &mut dyn Native, surface: &Surface) -> Result<()> {
     let frame = Frame { text: &surface.text, speech: surface.speech.as_deref(), computer: surface.computer, pan: surface.pan,
         context: 0, cursor: surface.cursor, dots: surface.dots.as_deref() };
     native.present(&frame).map(drop)
+}
+
+/// Add a form's fields, numbering their widgets from 1.
+fn add_fields(native: &mut dyn Native, id: ScreenId, fields: Vec<Field>) -> Result<Vec<(Field, u32)>> {
+    let mut ids = Vec::new();
+    for (n, field) in fields.into_iter().enumerate() {
+        let row = n as u32 + 1;
+        match &field {
+            Field::Line { label, value, flags, .. } => native.add_text(id, row, label, value, *flags)?,
+            Field::Choice { label, options, selected, .. } => {
+                let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                native.add_choice(id, row, label, &options, *selected)?;
+            }
+            Field::Check { label, checked, .. } => native.add_toggle(id, row, label, *checked)?,
+            Field::Text { value, .. } => native.add_status(id, row, value)?,
+        }
+        ids.push((field, row));
+    }
+    Ok(ids)
+}
+
+/// Open a live form's fields on the reader, on the field with key `at` (else the first), or the one
+/// after it when the reader had `moved_on` (the last field stays in hand: the cursor reaches fields
+/// only, not the confirm row): what it shows, and the key of the field in hand.
+fn open_live<A>(native: &mut dyn Native, id: ScreenId, form: &LiveForm<A>, fields: Vec<Field>, at: Option<&str>, moved_on: bool)
+    -> Result<Opened> {
+    match &form.buttons {
+        Some((confirm, cancel)) => native.form_with(id, &form.title, confirm, cancel)?,
+        None => native.form(id, &form.title)?,
+    }
+    let shown = add_fields(native, id, fields)?;
+    let index = at.and_then(|key| shown.iter().position(|(field, _)| field.key() == key))
+        .map_or(0, |at| if moved_on { (at + 1).min(shown.len().saturating_sub(1)) } else { at });
+    if index > 0 { native.cursor(id, index)?; }
+    let in_hand = shown.get(index).map(|(field, _)| field.key().to_string());
+    Ok((shown, in_hand))
+}
+
+/// Whether a form's fields are the same widgets as before, so only their values need setting.
+fn same_fields(old: &[(Field, u32)], new: &[Field]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|((o, _), n)| match (o, n) {
+        (Field::Line { key: a, label: la, flags: fa, .. }, Field::Line { key: b, label: lb, flags: fb, .. }) => a == b && la == lb && fa == fb,
+        (Field::Choice { key: a, label: la, options: oa, .. }, Field::Choice { key: b, label: lb, options: ob, .. }) => a == b && la == lb && oa == ob,
+        (Field::Check { key: a, label: la, .. }, Field::Check { key: b, label: lb, .. }) => a == b && la == lb,
+        (Field::Text { key: a, .. }, Field::Text { key: b, .. }) => a == b,
+        _ => false,
+    })
 }
 
 fn read_form(native: &dyn Native, screen: ScreenId, fields: &[(Field, u32)]) -> Result<FormValues> {

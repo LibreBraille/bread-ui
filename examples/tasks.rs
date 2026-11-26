@@ -2,7 +2,8 @@
 //! and the screen's actions (add, clear done, sort with a submenu, settings in a form, a sync on a
 //! thread of its own behind a wait screen, about in the document reader, export and import through
 //! the file picker, a reminder toast, a reminder question from the notification centre a little
-//! later, over whatever app is current). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
+//! later, over whatever app is current; a profile in a live form, its changes applied as they are
+//! made and a name refused on the form itself). Keys: Enter+N adds a task; Enter+R renames and Backspace+D
 //! deletes the task in hand; letters typed quickly find a row. "deleted" is said after the row that
 //! takes the deleted one's place; clearing with none done plays the error tone. The tasks load on
 //! a thread (the list reads "loading" until they arrive). A summary row opens the counts on Enter
@@ -11,13 +12,15 @@
 //! activity, service (the firmware menu passes the activity); `--sdk-abi` and `--probe` check
 //! without opening a UI.
 use bread_app::{App, Options, WaitFlags};
-use bread_ui::{run, Ctx, Feedback, Field, Item, Key, ListScreen, MenuItem, Notice, Picker};
+use bread_ui::{run, Ctx, Feedback, Field, FormChange, Item, Key, ListScreen, LiveForm, MenuItem, Notice, Picker};
 use std::time::Duration;
 
 struct Task { id: u32, name: String, done: bool }
 struct Tasks {
     tasks: Vec<Task>, next: u32, by_name: bool, owner: String,
     loading: bool, loaded: bool, summary: bool, syncing: Option<(u32, u32)>,
+    /// The profile form's refusal, while it has one.
+    refusal: Option<String>,
 }
 
 fn log(what: impl AsRef<str>) { eprintln!("tasks: {}", what.as_ref()); }
@@ -53,7 +56,7 @@ fn main() -> bread_app::Result<()> {
         activity: arg(2, "1").parse().unwrap_or(1), service: arg(3, "com.humanware.app.terminal"), width: None, widgets: false });
     let app = App::open(&Options { width: App::cells().or(Some(20)), widgets: true, ..options })?;
     let state = Tasks { tasks: Vec::new(), next: 0, by_name: false, owner: String::new(),
-        loading: false, loaded: false, summary: false, syncing: None };
+        loading: false, loaded: false, summary: false, syncing: None, refusal: None };
 
     let screen = ListScreen::new("no tasks", |t: &Tasks| {
         let mut items = vec![Item::new("add", "add task").open(add_task)];
@@ -157,7 +160,35 @@ fn main() -> bread_app::Result<()> {
             });
         log("reminder asked");
         ui.after(Duration::from_secs(20), move |_, ui| { ui.close_system(key); log("reminder closed"); });
-    }));
+    }))
+    // A live form: each change is applied as it is made. "nobody" is refused: the name is put back
+    // and the refusal stays on the form, above its fields, until a name is taken.
+    .action("profile", |t: &mut Tasks, ui| {
+        t.refusal = None;
+        ui.live_form(LiveForm::new("profile", |t: &Tasks| {
+            let mut fields = Vec::new();
+            if let Some(refusal) = &t.refusal { fields.push(Field::text("refusal", refusal)); }
+            fields.push(Field::line("owner", "owner", &t.owner));
+            fields.push(Field::check("names", "sort by name", t.by_name));
+            fields
+        })
+        .buttons("done", "close")
+        .on_change(|t: &mut Tasks, ui, change| {
+            log(format!("profile {change:?}"));
+            match change {
+                // Said after the field the form is on.
+                FormChange::Line { value, .. } if value == "nobody" => {
+                    t.refusal = Some("nobody is not a name".into());
+                    ui.say_after("nobody is not a name");
+                }
+                FormChange::Line { value, .. } => { t.owner = value; t.refusal = None; }
+                FormChange::Check { checked, .. } => t.by_name = checked,
+                _ => {}
+            }
+        })
+        .on_confirm(|t: &mut Tasks, _| log(format!("profile done {} {}", t.owner, t.by_name)))
+        .on_cancel(|_, _| log("profile closed")));
+    });
 
     log("ready");
     run(app, state, screen)
