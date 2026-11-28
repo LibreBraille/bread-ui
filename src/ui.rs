@@ -1,7 +1,7 @@
 //! The screen stack: what each screen shows, kept in sync with the reader's widgets.
 use crate::item::{Action, Feedback, Field, Fold, FormChange, FormValues, Item, Kind, MenuItem, Notice, Surface, View};
 use crate::key::Key;
-use crate::native::Native;
+use crate::native::{Native, Positions};
 use crate::picker::Picker;
 use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, SystemKind, WaitFlags, ROOT};
 use std::any::Any;
@@ -29,8 +29,16 @@ pub trait Screen<A> {
     fn closed(&mut self, _app: &mut A, _ui: &mut Ctx<A>) {}
     /// Whether the screen still stands: one that does not is closed.
     fn stands(&self, _app: &A) -> bool { true }
-    /// A surface's key (its Exit goes to [`Screen::back`]).
-    fn input(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _input: Input) {}
+    /// A surface's key (its Exit goes to [`Screen::back`]). `reader` translates and measures
+    /// braille now, as an editor needs to move its cursor or follow a routing key. A routing key
+    /// pressed on a frame older than the one last drawn never arrives: it named a cell of
+    /// something no longer shown.
+    fn input(&mut self, _app: &mut A, _ui: &mut Ctx<A>, _reader: &mut Reader, _input: Input) {}
+    /// A surface's drawing, made with `reader` (to lay out cells from [`Reader::braille`]), in
+    /// place of the one its view gives; `None` keeps the view's. Drawn after everything that
+    /// happens while it is on top, a state change included: a change of the user's braille
+    /// table or grade is one, so compare [`Reader::translation_revision`] with what was translated.
+    fn draw(&mut self, _app: &A, _reader: &mut Reader) -> Option<Surface> { None }
     /// Whether what a list shows has arrived: until it has, the list reads "loading" (the
     /// firmware's word) rather than that it is empty.
     fn loaded(&self, _app: &A) -> bool { true }
@@ -187,6 +195,52 @@ pub struct FormKey(u64);
 /// A screen on the stack, as [`Ctx::push`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScreenKey(u64);
+
+/// A surface's frame as it went on the display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    /// Translated cells in the whole text, for panning.
+    pub extent: usize,
+    /// Text cells visible in the frame: a routing key beyond them is on blank cells.
+    pub occupied: usize,
+    /// The frame's serial: routing keys pressed on another frame are dropped.
+    pub frame: u64,
+}
+
+/// What a surface asks of the reader while it handles a key or draws ([`Screen::input`],
+/// [`Screen::draw`]): translating and measuring braille now, rather than after the callback as
+/// [`Ctx`] does what it is asked.
+pub struct Reader<'a> {
+    native: &'a mut dyn Native,
+    drawn: Option<Drawn>,
+}
+impl<'a> Reader<'a> {
+    fn new(native: &'a mut dyn Native, drawn: Option<Drawn>) -> Reader<'a> { Reader { native, drawn } }
+    /// The display's width in cells.
+    pub fn width(&self) -> usize { self.native.width() }
+    /// The screen's last frame on the display, if it has been drawn.
+    pub fn drawn(&self) -> Option<Drawn> { self.drawn }
+    /// `text` translated as a frame shows it (with the table the firmware uses for the display, or
+    /// computer braille), with the cell each character starts and the characters each cell
+    /// belongs to. Draw its cells as a frame with empty text and them as its dots, and the display
+    /// is exactly them. `cursor` is a text index.
+    pub fn braille(&mut self, text: &str, computer: bool, cursor: usize) -> Result<Box<dyn Positions>> {
+        self.native.braille(text, computer, cursor)
+    }
+    /// Cells typed on a surface with `raw_cells`, translated together, so a capital or number
+    /// sign or a contraction means what it does with what follows it.
+    pub fn backtranslate_cells(&self, cells: &[u8], computer: bool) -> Result<String> { self.native.backtranslate_cells(cells, computer) }
+    /// What the key just handled means in the firmware's keymap `context` ("EditPrompt"...): the
+    /// name of its command, as an editor names its editing keys with `edit_keys`.
+    pub fn input_command(&mut self, context: &str) -> Result<Option<String>> { self.native.input_command(context) }
+    /// The firmware's translation revision: it changes with the braille table, grade or language.
+    pub fn translation_revision(&mut self) -> Result<u32> { self.native.translation_revision() }
+    /// Inputs dropped since the last call: keys typed during a screen change, or past a full
+    /// queue (bread-ui's surfaces recover from one, as a state change).
+    pub fn lost(&mut self) -> u64 { self.native.lost() }
+    /// A firmware message id in the device's language.
+    pub fn translate(&mut self, id: &str) -> String { self.native.translate(id) }
+}
 #[cfg(test)]
 impl ScreenKey { pub(crate) fn first() -> ScreenKey { ScreenKey(1) } }
 /// A wait screen from [`Ctx::wait`].
@@ -452,6 +506,8 @@ struct Entry<A> {
     screen: Box<dyn Screen<A>>,
     native: ScreenId,
     surface: bool,
+    /// A surface's last frame on the display.
+    drawn: Option<Drawn>,
     shown: Option<Vec<Shown>>,
     items: Vec<Item<A>>,
     row_ids: HashMap<String, u32>,
@@ -565,6 +621,9 @@ impl<A: 'static> Ui<A> {
     /// Show the bottom screen, on the root.
     pub fn start(&mut self, native: &mut dyn Native, app: &mut A, base: impl Screen<A> + 'static) -> Result<()> {
         self.foreground = native.foreground();
+        // From now on a change of the user's braille table or grade is a state change, which draws
+        // the top surface again. A firmware without the revision only never reports one.
+        let _ = native.translation_revision();
         let mut ctx = self.ctx(None);
         ctx.push(base);
         self.settle(native, app, ctx)
@@ -610,9 +669,14 @@ impl<A: 'static> Ui<A> {
             match input {
                 Input::State => {}
                 Input::Command(Command::Back) if self.stack[i].surface => self.back(app, &mut ctx, i),
+                // A routing key names a cell of the frame shown when it was pressed: of an older
+                // one, it would land on the wrong character.
+                Input::Route(_) if self.stack[i].surface && self.stack[i].drawn.map(|d| d.frame) != Some(native.input_frame()) => {}
                 other if self.stack[i].surface => {
                     ctx.this = Some(self.stack[i].key);
-                    self.stack[i].screen.input(app, &mut ctx, other);
+                    let entry = &mut self.stack[i];
+                    let mut reader = Reader::new(native, entry.drawn);
+                    entry.screen.input(app, &mut ctx, &mut reader, other);
                 }
                 _ => {}
             }
@@ -955,19 +1019,19 @@ impl<A: 'static> Ui<A> {
     fn apply(&mut self, native: &mut dyn Native, app: &mut A, op: Op<A>) -> Result<Option<Ctx<A>>> {
         match op {
             Op::Push(key, screen) => {
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
+                let entry = Entry { key, screen, native: ROOT, surface: false, drawn: None, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                 let entry = self.show_native(native, app, entry)?;
                 self.stack.push(entry);
             }
             Op::Insert(key, screen, above) => {
                 if let Some(at) = self.stack.iter().position(|e| e.key == above) {
-                    let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
+                    let entry = Entry { key, screen, native: ROOT, surface: false, drawn: None, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                     self.restack(native, app, at + 1, false, Some(entry))?;
                 }
             }
             Op::Replace(old, key, screen) => {
                 let Some(at) = self.stack.iter().position(|e| e.key == old) else { return Ok(None) };
-                let entry = Entry { key, screen, native: ROOT, surface: false, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
+                let entry = Entry { key, screen, native: ROOT, surface: false, drawn: None, shown: None, items: Vec::new(), row_ids: HashMap::new(), next_row: 0, in_hand: None, keys: Default::default(), typed: String::new(), typed_at: None };
                 let mut gone = if at == 0 {
                     // The bottom screen is the root: it stays, showing the new screen.
                     let base = &mut self.stack[0];
@@ -1050,15 +1114,18 @@ impl<A: 'static> Ui<A> {
         Ok(None)
     }
 
-    /// Make `entry`'s native screen: the root for a bottom list, else a pushed list or surface.
+    /// Make `entry`'s native screen: the root for the bottom screen (a list in an app opened with
+    /// widgets, else a surface), else a pushed list or surface.
     fn show_native(&mut self, native: &mut dyn Native, app: &mut A, mut entry: Entry<A>) -> Result<Entry<A>> {
         let base = self.stack.is_empty();
         let view = entry.screen.view(app);
         entry.surface = matches!(view, View::Surface(_));
-        entry.native = if base && !entry.surface { ROOT } else { self.next_screen += 1; ScreenId(self.next_screen) };
-        entry.shown = None;
+        entry.native = if base { ROOT } else { self.next_screen += 1; ScreenId(self.next_screen) };
+        (entry.shown, entry.drawn) = (None, None);
         match (base, view) {
-            (_, View::Surface(s)) => native.push_surface(entry.native, bread_app::SurfaceFlags { can_back: true, ..s.flags })?,
+            // A full key queue drops its keys and redraws, rather than failing every later poll.
+            (true, View::Surface(s)) => native.surface(entry.key.0, bread_app::SurfaceFlags { can_back: true, recover_overflow: true, ..s.flags })?,
+            (false, View::Surface(s)) => native.push_surface(entry.native, bread_app::SurfaceFlags { can_back: true, recover_overflow: true, ..s.flags })?,
             (true, View::List { .. }) => native.can_back(ROOT, true)?,
             (false, View::List { .. }) => native.push(entry.native)?,
         }
@@ -1099,7 +1166,14 @@ impl<A: 'static> Ui<A> {
         let view = self.stack[i].screen.view(app);
         let loaded = self.stack[i].screen.loaded(app);
         match view {
-            View::Surface(surface) => { present(native, &surface)?; }
+            View::Surface(surface) => {
+                let entry = &mut self.stack[i];
+                let surface = entry.screen.draw(app, &mut Reader::new(native, entry.drawn)).unwrap_or(surface);
+                let presented = present(native, &surface)?;
+                if presented.shown {
+                    entry.drawn = Some(Drawn { extent: presented.extent, occupied: presented.occupied, frame: native.frame_serial() });
+                }
+            }
             View::List { items, empty } => {
                 let (items, empty) = if loaded { (items, empty) } else { (Vec::new(), LOADING.to_string()) };
                 let details: Vec<String> = items.iter().map(|item| translate(&mut self.texts, native, &item.detail)).collect();
@@ -1152,10 +1226,10 @@ fn translate(cache: &mut HashMap<String, String>, native: &mut dyn Native, text:
     cache.entry(text.to_string()).or_insert_with(|| native.translate(text)).clone()
 }
 
-fn present(native: &mut dyn Native, surface: &Surface) -> Result<()> {
+fn present(native: &mut dyn Native, surface: &Surface) -> Result<bread_app::Presented> {
     let frame = Frame { text: &surface.text, speech: surface.speech.as_deref(), computer: surface.computer, pan: surface.pan,
         context: 0, cursor: surface.cursor, dots: surface.dots.as_deref() };
-    native.present(&frame).map(drop)
+    native.present(&frame)
 }
 
 /// Add a form's fields, numbering their widgets from 1.
