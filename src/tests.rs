@@ -13,6 +13,11 @@ struct Fake {
     value_text: String,
     foreground: bool,
     system_next: u32,
+    /// The display's frame serial, and the frame the last input was pressed on.
+    frame: u64,
+    pressed: u64,
+    revision: u32,
+    extent: usize,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -46,11 +51,12 @@ impl Native for Fake {
         self.log(format!("updateprogress {} {d}/{t} {step:?}", s.0))
     }
     fn push(&mut self, s: ScreenId) -> Result<()> { self.log(format!("push {}", s.0)) }
-    fn push_surface(&mut self, s: ScreenId, f: SurfaceFlags) -> Result<()> { self.log(format!("surface {} back={}", s.0, f.can_back)) }
+    fn push_surface(&mut self, s: ScreenId, f: SurfaceFlags) -> Result<()> { self.log(format!("surface {} back={} recover={}", s.0, f.can_back, f.recover_overflow)) }
     fn pop(&mut self, s: ScreenId) -> Result<()> { self.log(format!("pop {}", s.0)) }
     fn present(&mut self, f: &Frame) -> Result<Presented> {
-        self.log(format!("present {}", f.text))?;
-        Ok(Presented { shown: true, extent: 0, occupied: 0 })
+        match f.dots { Some(dots) => self.log(format!("present {} dots {dots:?}", f.text))?, None => self.log(format!("present {}", f.text))? }
+        self.frame += 1;
+        Ok(Presented { shown: true, extent: self.extent, occupied: self.extent.min(20) })
     }
     fn ask(&mut self, s: ScreenId, q: &str) -> Result<()> { self.log(format!("ask {} {q}", s.0)) }
     fn ask_choice(&mut self, s: ScreenId, o: &[&str], i: usize) -> Result<()> { self.log(format!("askchoice {} {} {i}", s.0, o.join("/"))) }
@@ -87,6 +93,29 @@ impl Native for Fake {
     fn focus(&mut self, a: i32) -> Result<bool> { self.log(format!("focus {a}")).map(|_| true) }
     fn foreground(&self) -> bool { self.foreground }
     fn translate(&mut self, id: &str) -> String { if id == "Mess_Folder" { "folder".into() } else { id.into() } }
+    fn surface(&mut self, view: u64, f: SurfaceFlags) -> Result<()> { self.log(format!("rootsurface {view} back={} recover={}", f.can_back, f.recover_overflow)) }
+    fn frame_serial(&self) -> u64 { self.frame }
+    fn input_frame(&self) -> u64 { self.pressed }
+    fn translation_revision(&mut self) -> Result<u32> { Ok(self.revision) }
+    fn lost(&mut self) -> u64 { 0 }
+    fn braille(&mut self, text: &str, _computer: bool, cursor: usize) -> Result<Box<dyn Positions>> {
+        Ok(Box::new(FakeBraille { cells: text.chars().map(|c| Key::typed(c).dots().unwrap_or(0)).collect(), cursor, revision: self.revision }))
+    }
+    fn backtranslate_cells(&self, cells: &[u8], _computer: bool) -> Result<String> {
+        Ok(cells.iter().map(|&d| ('a'..='z').find(|&c| Key::typed(c).dots() == Some(d)).unwrap_or('?')).collect())
+    }
+    fn input_command(&mut self, context: &str) -> Result<Option<String>> { Ok(Some(format!("{context}:word"))) }
+}
+
+/// Computer braille, one cell a letter.
+struct FakeBraille { cells: Vec<u8>, cursor: usize, revision: u32 }
+impl Positions for FakeBraille {
+    fn cells(&self) -> &[u8] { &self.cells }
+    fn len(&self) -> usize { self.cells.len() }
+    fn cursor_cell(&self) -> usize { self.cursor.min(self.cells.len()) }
+    fn revision(&self) -> u32 { self.revision }
+    fn cell_of(&mut self, index: usize) -> Result<usize> { Ok(index.min(self.cells.len())) }
+    fn text_of(&mut self, cell: usize) -> Result<bread_app::TextAt> { Ok(bread_app::TextAt { index: cell, first: cell, last: cell }) }
 }
 
 /// The app state the tests drive: rows by key and label, and what callbacks did.
@@ -292,7 +321,7 @@ fn a_screen_that_no_longer_stands_is_closed() {
 struct Canvas;
 impl Screen<State> for Canvas {
     fn view(&mut self, s: &State) -> View<State> { View::Surface(Surface { text: format!("at {}", s.log.len()), ..Surface::default() }) }
-    fn input(&mut self, s: &mut State, _: &mut Ctx<State>, input: Input) { s.log.push(format!("{input:?}")); }
+    fn input(&mut self, s: &mut State, _: &mut Ctx<State>, _: &mut Reader, input: Input) { s.log.push(format!("{input:?}")); }
 }
 
 #[test]
@@ -304,11 +333,85 @@ fn a_surface_is_drawn_and_takes_keys_and_exit_closes_it() {
     ui.event(&mut f, &mut s, Event::Activated { screen: ROOT, id: 1 }).unwrap();
     let calls = f.take();
     let canvas = id_of(&calls, "surface ");
-    assert_eq!(calls, [format!("surface {canvas} back=true"), "present at 0".to_string()]);
+    assert_eq!(calls, [format!("surface {canvas} back=true recover=true"), "present at 0".to_string()]);
     ui.input(&mut f, &mut s, Input::Command(bread_app::Command::Next)).unwrap();
     assert_eq!(f.take(), ["present at 1"], "drawn again with the new state");
     ui.input(&mut f, &mut s, Input::Command(bread_app::Command::Back)).unwrap();
     assert_eq!(f.take()[0], format!("pop {canvas}"));
+}
+
+/// A one-line editor on a surface: drawn from its braille with the reader, its cursor following
+/// routing keys and its typed cells back-translated together.
+#[derive(Default)]
+struct Line { text: String, cursor: usize, braille: Option<Box<dyn Positions>> }
+impl Screen<State> for Line {
+    fn view(&mut self, _: &State) -> View<State> { View::Surface(Surface::default()) }
+    fn draw(&mut self, _: &State, reader: &mut Reader) -> Option<Surface> {
+        let revision = reader.translation_revision().ok();
+        if self.braille.as_ref().map(|b| b.revision()) != revision { self.braille = None; }
+        let braille = match &mut self.braille { Some(b) => b, None => self.braille.insert(reader.braille(&self.text, false, self.cursor).ok()?) };
+        let mut dots = braille.cells().to_vec();
+        dots.resize(reader.width(), 0);
+        Some(Surface { cursor: braille.cell_of(self.cursor).ok(), dots: Some(dots), ..Surface::default() })
+    }
+    fn input(&mut self, s: &mut State, _: &mut Ctx<State>, reader: &mut Reader, input: Input) {
+        match input {
+            Input::Route(cell) => { if let Some(b) = &mut self.braille { self.cursor = b.text_of(cell).map(|at| at.first).unwrap_or(self.cursor); } }
+            Input::Text(c) if ('\u{2800}'..='\u{28ff}').contains(&c) => {
+                let typed = reader.backtranslate_cells(&[(c as u32 - 0x2800) as u8], false).unwrap_or_default();
+                self.text.insert_str(self.cursor, &typed);
+                self.cursor += typed.len();
+                self.braille = None;
+            }
+            Input::Raw { .. } => s.log.push(reader.input_command("EditPrompt").unwrap_or_default().unwrap_or_default()),
+            _ => {}
+        }
+        s.log.push(format!("cursor {} drawn {:?}", self.cursor, reader.drawn().map(|d| d.extent)));
+    }
+}
+
+#[test]
+fn a_surface_draws_with_the_reader_and_routing_keys_of_an_old_frame_are_dropped() {
+    let screen = ListScreen::new("", |_: &State| vec![Item::new("l", "l").open(|_, ui| { ui.push(Line { text: "ab".into(), ..Line::default() }); })]);
+    let (mut s, mut f) = (State::default(), Fake { extent: 2, ..Fake::default() });
+    let mut ui = started(&mut s, &mut f, screen);
+    f.take();
+    ui.event(&mut f, &mut s, Event::Activated { screen: ROOT, id: 1 }).unwrap();
+    let a = Key::typed('a').dots().unwrap();
+    let b = Key::typed('b').dots().unwrap();
+    let blank = |n: usize| std::iter::repeat_n(0u8, n);
+    let line: Vec<u8> = [a, b].into_iter().chain(blank(18)).collect();
+    assert_eq!(f.take()[1], format!("present  dots {line:?}"));
+    // A routing key on the frame shown moves the cursor; one pressed on an older frame is dropped.
+    f.pressed = f.frame;
+    ui.input(&mut f, &mut s, Input::Route(1)).unwrap();
+    assert_eq!(s.log, ["cursor 1 drawn Some(2)"]);
+    f.pressed = f.frame - 1;
+    ui.input(&mut f, &mut s, Input::Route(0)).unwrap();
+    assert_eq!(s.log.len(), 1, "the old frame's routing key never arrives");
+    // A typed cell goes in at the cursor, translated with the reader.
+    f.pressed = f.frame;
+    ui.input(&mut f, &mut s, Input::Text(char::from_u32(0x2800 + u32::from(Key::typed('x').dots().unwrap())).unwrap())).unwrap();
+    assert_eq!(s.log[1], "cursor 2 drawn Some(2)");
+    let x = Key::typed('x').dots().unwrap();
+    let line: Vec<u8> = [a, x, b].into_iter().chain(blank(17)).collect();
+    assert_eq!(f.take().last().unwrap(), &format!("present  dots {line:?}"));
+    // A key named with the reader's keymap lookup.
+    ui.input(&mut f, &mut s, Input::Raw { key_type: 1, state: 1, aux: 0, source: 0, value: 0 }).unwrap();
+    assert_eq!(s.log[2], "EditPrompt:word");
+    // A translation change (a state change) draws it again, translated again.
+    f.revision += 1;
+    ui.input(&mut f, &mut s, Input::State).unwrap();
+    assert!(f.take().last().unwrap().starts_with("present  dots"));
+}
+
+#[test]
+fn a_bottom_surface_is_the_root() {
+    let (mut s, mut f) = (State::default(), Fake::default());
+    let _ui = started(&mut s, &mut f, Canvas);
+    let calls = f.take();
+    assert!(calls[0].starts_with("rootsurface ") && calls[0].ends_with(" back=true recover=true"), "{calls:?}");
+    assert_eq!(calls[1], "present at 0");
 }
 
 #[test]

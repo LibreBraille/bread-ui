@@ -1,6 +1,6 @@
 //! What the screen layer asks of the reader: `bread_app::App`, or a recording fake in tests.
 use crate::item::Notice;
-use bread_app::{text, App, Frame, Presented, Result, Row, ScreenId, SurfaceFlags, System, SystemKind, TextFlags, WaitFlags};
+use bread_app::{text, App, Braille, Frame, Presented, Result, Row, ScreenId, SurfaceFlags, System, SystemKind, TextAt, TextFlags, WaitFlags};
 use std::time::Duration;
 
 /// The native calls the screens are built from (a subset of [`App`]'s).
@@ -70,6 +70,51 @@ pub trait Native {
     fn home(&mut self) -> Result<()>;
     /// A firmware message id in the device's language, or `id` itself when there is none.
     fn translate(&mut self, id: &str) -> String;
+
+    // ---- surfaces --------------------------------------------------------------------------
+
+    /// Make the root a surface (an app opened without widgets): `view` names what it shows.
+    fn surface(&mut self, view: u64, flags: SurfaceFlags) -> Result<()>;
+    /// The serial of the last frame written to the display.
+    fn frame_serial(&self) -> u64;
+    /// The serial of the frame shown when the input the last poll returned was pressed.
+    fn input_frame(&self) -> u64;
+    /// The firmware's translation revision; asking once makes a change a state change.
+    fn translation_revision(&mut self) -> Result<u32>;
+    /// Inputs and widget events dropped since the last call.
+    fn lost(&mut self) -> u64;
+    /// `text` translated as a frame shows it, with its positions.
+    fn braille(&mut self, text: &str, computer: bool, cursor: usize) -> Result<Box<dyn Positions>>;
+    /// Cells back-translated together.
+    fn backtranslate_cells(&self, cells: &[u8], computer: bool) -> Result<String>;
+    /// What the input the last poll returned means in the keymap `context`.
+    fn input_command(&mut self, context: &str) -> Result<Option<String>>;
+}
+
+/// A line translated as the display shows it, with its positions (`bread_app::Braille` on the
+/// reader): see [`crate::Reader::braille`].
+pub trait Positions {
+    /// The cells (bit 0 dot 1 ... bit 7 dot 8).
+    fn cells(&self) -> &[u8];
+    /// The text's length in characters: the end index.
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    /// The cell of the cursor given when it was translated.
+    fn cursor_cell(&self) -> usize;
+    /// The translation revision it was made with: translate again when the reader's differs.
+    fn revision(&self) -> u32;
+    /// The first cell of text index `index` (the end is the cell count).
+    fn cell_of(&mut self, index: usize) -> Result<usize>;
+    /// Where cell `cell` is in the text (a routing key: the pan plus its cell).
+    fn text_of(&mut self, cell: usize) -> Result<TextAt>;
+}
+impl Positions for Braille {
+    fn cells(&self) -> &[u8] { Braille::cells(self) }
+    fn len(&self) -> usize { Braille::len(self) }
+    fn cursor_cell(&self) -> usize { Braille::cursor_cell(self) }
+    fn revision(&self) -> u32 { Braille::revision(self) }
+    fn cell_of(&mut self, index: usize) -> Result<usize> { Braille::cell_of(self, index) }
+    fn text_of(&mut self, cell: usize) -> Result<TextAt> { Braille::text_of(self, cell) }
 }
 
 impl Native for App {
@@ -139,4 +184,14 @@ impl Native for App {
     fn translate(&mut self, id: &str) -> String {
         std::ffi::CString::new(id).ok().and_then(|c| App::translate(self, &c, false).ok()).unwrap_or_else(|| id.to_string())
     }
+    fn surface(&mut self, view: u64, flags: SurfaceFlags) -> Result<()> { App::surface(self, view, flags) }
+    fn frame_serial(&self) -> u64 { App::frame_serial(self) }
+    fn input_frame(&self) -> u64 { App::input_frame(self) }
+    fn translation_revision(&mut self) -> Result<u32> { App::translation_revision(self) }
+    fn lost(&mut self) -> u64 { App::lost(self) }
+    fn braille(&mut self, text: &str, computer: bool, cursor: usize) -> Result<Box<dyn Positions>> {
+        Ok(Box::new(Braille::new(self, text, computer, cursor)?))
+    }
+    fn backtranslate_cells(&self, cells: &[u8], computer: bool) -> Result<String> { App::backtranslate_cells(self, cells, computer) }
+    fn input_command(&mut self, context: &str) -> Result<Option<String>> { App::input_command(self, context) }
 }

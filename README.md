@@ -20,6 +20,16 @@ An app is a stack of **screens** over its own state `A`:
   - a full rebuild happens only when the order changes, and the row in hand is put back.
 
   A field the app didn't change is never set, so typing in progress is never overwritten.
+- **A surface draws itself** (`View::Surface`, or `Screen::draw` to draw with the `Reader`):
+  - its keys go to `Screen::input`, with a `Reader` that answers now: `braille` (a line in the
+    display's braille, with the cell each character starts and the characters each cell belongs
+    to, for a cursor and routing keys), `backtranslate_cells` (cells typed with `raw_cells`,
+    translated together), `input_command` (the firmware's name for a key), and the last frame
+    `drawn` (its extent, for panning);
+  - a routing key pressed on an older frame than the one last drawn is dropped, a change of the
+    user's braille table or grade draws it again (compare `translation_revision` with what was
+    translated), and a full key queue drops its keys and redraws instead of failing;
+  - the bottom screen is the app's root: a list in an app opened with `widgets`, else a surface.
 - **Callbacks act through `Ctx`:**
   - `push`, `insert` (under another screen), `replace`, `close`, `land` (the row in hand);
   - `say` (interrupting), `say_after` (after what the screens say once brought up to date, such as
