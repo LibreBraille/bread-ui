@@ -172,8 +172,8 @@ impl<A> LiveForm<A> {
     }
     /// Whether it still stands: one that does not is closed, and told nothing.
     pub fn stands(mut self, stands: impl Fn(&A) -> bool + 'static) -> Self { self.stands = Some(Box::new(stands)); self }
-    /// The actions of the field with a key, on the menu key's menu. A reader reports the menu key
-    /// on a form from bread-app-runtime 0.3-5; before that they are not offered.
+    /// The actions of the field with a key, on the menu key's menu (bread-app-runtime 0.3-7 reports
+    /// the menu key on a form).
     pub fn actions(mut self, actions: impl Fn(&A, &str) -> Vec<Action<A>> + 'static) -> Self { self.actions = Some(Box::new(actions)); self }
     /// Open on the field with `key` instead of the first. A form opening on a line starts editing
     /// it, as the firmware's forms do.
