@@ -232,6 +232,10 @@ pub enum Field {
     Check { key: String, label: String, checked: bool },
     /// A line to read, which holds nothing.
     Text { key: String, value: String },
+    /// A row Enter presses, without closing the form (bread-app-runtime 0.4-6): a live form hears
+    /// [`FormChange::Pressed`], and can open something over the form (an editor for a long field)
+    /// and come back to it as the person left it. A [`crate::Ctx::form`] has no one to tell.
+    Button { key: String, label: String },
 }
 impl Field {
     pub fn line(key: &str, label: &str, value: &str) -> Field {
@@ -242,8 +246,12 @@ impl Field {
     }
     pub fn check(key: &str, label: &str, checked: bool) -> Field { Field::Check { key: key.into(), label: label.into(), checked } }
     pub fn text(key: &str, value: &str) -> Field { Field::Text { key: key.into(), value: value.into() } }
+    pub fn button(key: &str, label: &str) -> Field { Field::Button { key: key.into(), label: label.into() } }
     pub(crate) fn key(&self) -> &str {
-        match self { Field::Line { key, .. } | Field::Choice { key, .. } | Field::Check { key, .. } | Field::Text { key, .. } => key }
+        match self {
+            Field::Line { key, .. } | Field::Choice { key, .. } | Field::Check { key, .. } | Field::Text { key, .. }
+            | Field::Button { key, .. } => key,
+        }
     }
 }
 
@@ -259,6 +267,8 @@ pub enum FormChange {
     Check { key: String, checked: bool },
     /// The field in hand changed, to the one with this key.
     Focus { key: String },
+    /// A [`Field::Button`] pressed; the form stays open.
+    Pressed { key: String },
 }
 
 /// What a form held when it was confirmed, by each field's key. A key the form had no such field

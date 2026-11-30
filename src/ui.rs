@@ -141,7 +141,8 @@ impl<A> Screen<A> for ListScreen<A> {
 /// typed), fields removed, added and moved, the reader staying on its field. A value the app does
 /// not take (its fields still hold the old one) is put back, and a
 /// refusal is a [`Field::Text`] line, so it stays on the form. The confirm row and the cancel row
-/// (or Exit) close it, as the firmware does: the app opens another to go on asking.
+/// (or Exit) close it, as the firmware does: the app opens another to go on asking. A
+/// [`Field::Button`] does not: it is pressed ([`FormChange::Pressed`]) and the form stays.
 pub struct LiveForm<A> {
     title: String,
     buttons: Option<(String, String)>,
@@ -1012,6 +1013,7 @@ impl<A: 'static> Ui<A> {
                 }
                 Field::Choice { selected, .. } => { *selected = native.choice(screen, id)?; FormChange::Choice { key, index: *selected } }
                 Field::Check { checked, .. } => { *checked = native.toggle(screen, id)?; FormChange::Check { key, checked: *checked } }
+                Field::Button { .. } => FormChange::Pressed { key },
                 Field::Text { .. } => return Ok(()),
             }
         };
@@ -1267,13 +1269,14 @@ fn add_fields(native: &mut dyn Native, id: ScreenId, fields: Vec<Field>) -> Resu
     let mut ids = Vec::new();
     for (n, field) in fields.into_iter().enumerate() {
         let row = n as u32 + 1;
-        add_field(native, id, row, &field)?;
+        add_field(native, id, row, n, &field)?;
         ids.push((field, row));
     }
     Ok(ids)
 }
 
-fn add_field(native: &mut dyn Native, id: ScreenId, row: u32, field: &Field) -> Result<()> {
+/// Add `field` as widget `row`, after the `count` there are.
+fn add_field(native: &mut dyn Native, id: ScreenId, row: u32, count: usize, field: &Field) -> Result<()> {
     match field {
         Field::Line { label, value, flags, .. } => native.add_text(id, row, label, value, *flags),
         Field::Choice { label, options, selected, .. } => {
@@ -1282,6 +1285,7 @@ fn add_field(native: &mut dyn Native, id: ScreenId, row: u32, field: &Field) -> 
         }
         Field::Check { label, checked, .. } => native.add_toggle(id, row, label, *checked),
         Field::Text { value, .. } => native.add_status(id, row, value),
+        Field::Button { label, .. } => native.insert_row(id, count, row, label),
     }
 }
 
@@ -1302,7 +1306,7 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
     for new in &fields {
         if !shown.iter().any(|(old, _)| old.key() == new.key()) {
             let row = shown.iter().map(|&(_, row)| row).max().unwrap_or(0) + 1;
-            add_field(native, screen, row, new)?;
+            add_field(native, screen, row, shown.len(), new)?;
             shown.push((new.clone(), row));
             changed = true;
         }
@@ -1316,12 +1320,13 @@ fn reshape(native: &mut dyn Native, screen: ScreenId, shown: &mut Vec<(Field, u3
             changed = true;
         }
     }
-    for ((old, n), new) in shown.iter_mut().zip(fields) {
+    for (at, ((old, n), new)) in shown.iter_mut().zip(fields).enumerate() {
         match (&*old, &new) {
             (Field::Line { value: a, .. }, Field::Line { value: b, .. }) if a != b => native.set_text(screen, *n, b)?,
             (Field::Choice { selected: a, .. }, Field::Choice { selected: b, .. }) if a != b => native.set_choice(screen, *n, *b)?,
             (Field::Check { checked: a, .. }, Field::Check { checked: b, .. }) if a != b => native.set_toggle(screen, *n, *b)?,
             (Field::Text { value: a, .. }, Field::Text { value: b, .. }) if a != b => native.set_status(screen, *n, b, false)?,
+            (Field::Button { label: a, .. }, Field::Button { label: b, .. }) if a != b => native.label(screen, at, b)?,
             _ => {}
         }
         *old = new;
@@ -1349,7 +1354,7 @@ fn same_field(old: &Field, new: &Field) -> bool {
         (Field::Line { key: a, label: la, flags: fa, .. }, Field::Line { key: b, label: lb, flags: fb, .. }) => a == b && la == lb && fa == fb,
         (Field::Choice { key: a, label: la, options: oa, .. }, Field::Choice { key: b, label: lb, options: ob, .. }) => a == b && la == lb && oa == ob,
         (Field::Check { key: a, label: la, .. }, Field::Check { key: b, label: lb, .. }) => a == b && la == lb,
-        (Field::Text { key: a, .. }, Field::Text { key: b, .. }) => a == b,
+        (Field::Text { key: a, .. }, Field::Text { key: b, .. }) | (Field::Button { key: a, .. }, Field::Button { key: b, .. }) => a == b,
         _ => false,
     }
 }
@@ -1362,7 +1367,7 @@ fn read_form(native: &dyn Native, screen: ScreenId, fields: &[(Field, u32)]) -> 
             Field::Line { .. } => { values.texts.insert(key, native.text(screen, *id)?); }
             Field::Choice { .. } => { values.choices.insert(key, native.choice(screen, *id)?); }
             Field::Check { .. } => { values.checks.insert(key, native.toggle(screen, *id)?); }
-            Field::Text { .. } => {}
+            Field::Text { .. } | Field::Button { .. } => {}
         }
     }
     Ok(values)

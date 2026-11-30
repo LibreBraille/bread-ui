@@ -17,7 +17,7 @@ use std::time::Duration;
 
 struct Task { id: u32, name: String, done: bool }
 struct Tasks {
-    tasks: Vec<Task>, next: u32, by_name: bool, owner: String,
+    tasks: Vec<Task>, next: u32, by_name: bool, owner: String, about: String,
     loading: bool, loaded: bool, summary: bool, syncing: Option<(u32, u32)>,
     /// The profile form's refusal, while it has one.
     refusal: Option<String>,
@@ -55,7 +55,7 @@ fn main() -> bread_app::Result<()> {
     let options = Options::from_env().unwrap_or_else(|| Options { name: arg(1, "com.humanware.app.terminal"),
         activity: arg(2, "1").parse().unwrap_or(1), service: arg(3, "com.humanware.app.terminal"), width: None, widgets: false });
     let app = App::open(&Options { width: App::cells().or(Some(20)), widgets: true, ..options })?;
-    let state = Tasks { tasks: Vec::new(), next: 0, by_name: false, owner: String::new(),
+    let state = Tasks { tasks: Vec::new(), next: 0, by_name: false, owner: String::new(), about: String::new(),
         loading: false, loaded: false, summary: false, syncing: None, refusal: None };
 
     let screen = ListScreen::new("no tasks", |t: &Tasks| {
@@ -170,6 +170,8 @@ fn main() -> bread_app::Result<()> {
             if let Some(refusal) = &t.refusal { fields.push(Field::text("refusal", refusal)); }
             fields.push(Field::line("owner", "owner", &t.owner));
             fields.push(Field::check("names", "sort by name", t.by_name));
+            // An action row: Enter opens the full-screen editor over the form, which stays.
+            fields.push(Field::button("about", &if t.about.is_empty() { "about".to_string() } else { format!("about: {}", t.about.replace('\n', " / ")) }));
             fields
         })
         .buttons("done", "close")
@@ -183,6 +185,9 @@ fn main() -> bread_app::Result<()> {
                 }
                 FormChange::Line { value, .. } => { t.owner = value; t.refusal = None; }
                 FormChange::Check { checked, .. } => t.by_name = checked,
+                FormChange::Pressed { .. } => ui.ask_line("about", t.about.clone(), true, |t: &mut Tasks, _, text| {
+                    if let Some(text) = text { log(format!("profile about {text:?}")); t.about = text; }
+                }),
                 _ => {}
             }
         })
