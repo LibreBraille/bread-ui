@@ -1,260 +1,144 @@
-//! A file picker: the device's storages, then their folders, as list screens on the stack.
+//! The file picker: the stock text and braille editors' own file screens, from the runtime
+//! (bread-app-runtime 0.4-2, through `bread_app::App::pick_file`).
 //!
-//! The firmware has no file picker widget; its own apps build one from lists. This one follows
-//! them: internal memory and whichever of the SD card, USB and cartridge are mounted, folders
-//! before files, Exit up to the parent, and the firmware's rule for ignored files (a name that
-//! starts with `.` or `~`, as `hwcommon::fileUtil::isIgnoredPath`). Labels are firmware message
-//! ids, so the picker reads in the device's language.
-use crate::{Ctx, Item, Once, Screen, ScreenKey, View};
-use bread_app::TextFlags;
-use std::cell::{Cell, RefCell};
+//! The runtime builds them from the reader's rows, dialogs and messages, so they look, sound and
+//! navigate like the stock editors': the storages (internal storage, then each USB stick or SD
+//! card as it comes and goes), the user's file manager sort order, the browser's shortcut keys,
+//! and Save As's own form. The picker only chooses a path: the app reads and writes the file.
+use crate::Ctx;
+use bread_app::{EncodingList, FileChange, Pick, PickMode};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
 
-/// Where the firmware keeps the user's files in internal memory.
-pub const INTERNAL: &str = "/mnt/user/userdata";
-/// Removable storages by mount point, as `Capabilities::getSupportedMountPath` lays them out.
-const REMOVABLE: [(&str, &str); 4] =
-    [("/mnt/sd", "Mess_SD"), ("/mnt/usb", "Mess_USB"), ("/mnt/usb-c", "Mess_USB"), ("/mnt/nls-cartridge", "Mess_Cartridge")];
-
-const FOLDER: &str = "Mess_Folder";
-const EMPTY: &str = "Mess_Empty";
-const FILENAME: &str = "Mess_Filename";
-const SELECT_FOLDER: &str = "Mess_SelectFolder";
-const NEW_FOLDER: &str = "Mess_CommandCreateFolder";
-const OVERWRITE: &str = "Mess_PasteOverwrite";
-const NAME_EMPTY: &str = "Mess_FileNameCannotBeEmpty";
-const FOLDER_EXISTS: &str = "Mess_FileFolderNameAlreadyExists";
-const ALREADY_EXISTS: &str = "Mess_AlreadyExists";
-const FAILED: &str = "Mess_Failed";
-
-/// A storage the picker starts from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Root {
-    pub path: PathBuf,
-    /// What its row says: a message id (`Mess_SD`) or plain text.
-    pub name: String,
-}
-impl Root {
-    pub fn new(path: impl Into<PathBuf>, name: impl Into<String>) -> Root { Root { path: path.into(), name: name.into() } }
-    /// The device's storages now: internal memory, then the removable ones that are mounted.
-    pub fn device() -> Vec<Root> {
-        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        let mounted = |point: &str| mounts.lines().any(|l| l.split(' ').nth(1) == Some(point));
-        let mut roots = vec![Root::new(INTERNAL, "Mess_InternalMemory")];
-        roots.extend(REMOVABLE.iter().filter(|(point, _)| mounted(point)).map(|(point, name)| Root::new(*point, *name)));
-        roots
-    }
-}
-
-/// Whether the firmware hides `name` from its file lists.
-pub fn ignored(name: &str) -> bool { name.starts_with('.') || name.starts_with('~') }
-
-/// What the picker picks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pick {
-    /// An existing file: Enter on it.
-    File,
-    /// A folder: its first row selects it.
-    Folder,
-    /// A file to write: its first row is the name, and Enter on a file takes its name (asking
-    /// before overwriting).
-    Save,
-}
+pub(crate) type Changed<A> = Rc<dyn Fn(&mut A, &mut Ctx<A>, FileChange)>;
 
 /// What to pick and where, for [`Ctx::pick`].
-#[derive(Clone, Debug)]
-pub struct Picker {
-    pick: Pick,
+pub struct Picker<A> {
+    mode: PickMode,
     name: String,
     extensions: Vec<String>,
     start: Option<PathBuf>,
-    roots: Option<Vec<Root>>,
+    select: Option<String>,
+    manage: bool,
+    changed: Option<Changed<A>>,
+    encodings: Option<(EncodingList, String)>,
 }
-impl Picker {
-    fn new(pick: Pick) -> Picker { Picker { pick, name: String::new(), extensions: Vec::new(), start: None, roots: None } }
-    pub fn file() -> Picker { Picker::new(Pick::File) }
-    pub fn folder() -> Picker { Picker::new(Pick::Folder) }
-    /// Save as `name` (the name row starts with it).
-    pub fn save(name: impl Into<String>) -> Picker { Picker { name: name.into(), ..Picker::new(Pick::Save) } }
-    /// Only files with these extensions (without the dot, any case). Saving adds the first to a
-    /// name without one of them.
-    pub fn extensions(mut self, extensions: &[&str]) -> Picker {
-        self.extensions = extensions.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect(); self
-    }
-    /// Open in `folder` (Exit goes up through its parents to the storages). By default the
-    /// picker opens in the first storage, internal memory.
-    pub fn start(mut self, folder: impl Into<PathBuf>) -> Picker { self.start = Some(folder.into()); self }
-    /// Pick from these storages instead of the device's.
-    pub fn roots(mut self, roots: Vec<Root>) -> Picker { self.roots = Some(roots); self }
-
-    fn shows(&self, name: &str, dir: bool) -> bool {
-        !ignored(name) && (dir || match self.pick {
-            Pick::Folder => false,
-            Pick::File | Pick::Save => self.extensions.is_empty() || self.extensions.contains(&extension(name)),
-        })
-    }
-    /// `name` with the first extension added, unless it has one of them.
-    fn named(&self, name: &str) -> String {
-        match self.extensions.first() {
-            Some(first) if !self.extensions.contains(&extension(name)) => format!("{name}.{first}"),
-            _ => name.to_string(),
-        }
-    }
-    fn roots_now(&self) -> Vec<Root> { self.roots.clone().unwrap_or_else(Root::device) }
-}
-
-fn extension(name: &str) -> String {
-    Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
-}
-
-struct Shared<A> { picker: Picker, done: Option<Once<A, Option<PathBuf>>>, base: Option<ScreenKey> }
-type Share<A> = Rc<RefCell<Shared<A>>>;
-
-/// Close the picker's screens, then tell the app.
-fn finish<A>(share: &Share<A>, app: &mut A, ui: &mut Ctx<A>, path: Option<PathBuf>) {
-    let (done, base) = { let mut s = share.borrow_mut(); (s.done.take(), s.base) };
-    if let Some(base) = base { ui.close_screen(base); }
-    if let Some(done) = done { done(app, ui, path); }
-}
-
-pub(crate) fn open<A: 'static>(ui: &mut Ctx<A>, picker: Picker, done: Once<A, Option<PathBuf>>) {
-    let roots = picker.roots_now();
-    let start = picker.start.clone().or_else(|| roots.first().map(|r| r.path.clone()));
-    let share = Rc::new(RefCell::new(Shared { picker, done: Some(done), base: None }));
-    let base = ui.push(Storages { share: share.clone() });
-    share.borrow_mut().base = Some(base);
-    let Some(start) = start else { return };
-    let Some(root) = roots.iter().find(|r| start.starts_with(&r.path) && r.path.is_dir()) else { return };
-    ui.land(root.path.to_string_lossy());
-    let mut path = root.path.clone();
-    ui.push(Folder::new(share.clone(), path.clone()));
-    for part in start.strip_prefix(&root.path).unwrap_or(Path::new("")).components() {
-        let next = path.join(part);
-        if !next.is_dir() { break; }
-        ui.land(part.as_os_str().to_string_lossy());
-        ui.push(Folder::new(share.clone(), next.clone()));
-        path = next;
+impl<A> Clone for Picker<A> {
+    fn clone(&self) -> Self {
+        Picker { mode: self.mode, name: self.name.clone(), extensions: self.extensions.clone(), start: self.start.clone(),
+            select: self.select.clone(), manage: self.manage, changed: self.changed.clone(), encodings: self.encodings.clone() }
     }
 }
-
-/// The storages: the picker's bottom screen. Exit on it cancels.
-struct Storages<A> { share: Share<A> }
-impl<A: 'static> Screen<A> for Storages<A> {
-    fn view(&mut self, _app: &A) -> View<A> {
-        let roots = self.share.borrow().picker.roots_now();
-        let items = roots.into_iter().filter(|r| r.path.is_dir()).map(|root| {
-            let share = self.share.clone();
-            let path = root.path.clone();
-            Item::new(root.path.to_string_lossy(), root.name)
-                .open(move |_, ui| { ui.push(Folder::new(share.clone(), path.clone())); })
-        }).collect();
-        View::List { items, empty: EMPTY.into() }
+impl<A> Picker<A> {
+    fn new(mode: PickMode) -> Self {
+        Picker { mode, name: String::new(), extensions: Vec::new(), start: None, select: None, manage: false, changed: None, encodings: None }
     }
-    fn closed(&mut self, app: &mut A, ui: &mut Ctx<A>) {
-        let done = self.share.borrow_mut().done.take();
-        if let Some(done) = done { done(app, ui, None); }
+    /// An existing file: folders first, then files; Enter on a file picks it.
+    pub fn file() -> Self { Picker::new(PickMode::Open) }
+    /// A folder: "select folder" picks the one shown.
+    pub fn folder() -> Self { Picker::new(PickMode::Folder) }
+    /// A file to write, in the stock Save As form, named `name`. Its extension is the first of
+    /// [`Picker::extensions`], or else `name`'s own; it needs one. The picker asks before
+    /// overwriting, and refuses names the firmware does not allow.
+    pub fn save(name: impl Into<String>) -> Self { Picker { name: name.into(), ..Picker::new(PickMode::Save) } }
+    /// Only files with these extensions (without the dot, any case); a name without one is
+    /// hidden. Saving adds the first to a name that does not end with it.
+    pub fn extensions(mut self, extensions: &[&str]) -> Self {
+        self.extensions = extensions.iter().map(|e| e.trim_start_matches('.').to_string()).filter(|e| !e.is_empty()).collect(); self
     }
-}
-
-struct Entry { name: String, dir: bool }
-
-/// One folder. It stands while the folder is there, so removing a card closes it.
-struct Folder<A> {
-    share: Share<A>,
-    path: PathBuf,
-    listed: Option<(Option<SystemTime>, Vec<Entry>)>,
-    stale: Rc<Cell<bool>>,
-}
-impl<A: 'static> Folder<A> {
-    fn new(share: Share<A>, path: PathBuf) -> Self { Folder { share, path, listed: None, stale: Rc::new(Cell::new(false)) } }
-
-    /// The folder's entries, read again when it changed: folders first, then by name.
-    fn entries(&mut self) -> &[Entry] {
-        let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        let stale = self.stale.replace(false);
-        if stale || modified.is_none() || !matches!(&self.listed, Some((when, _)) if *when == modified) {
-            let picker = self.share.borrow().picker.clone();
-            let mut entries: Vec<Entry> = std::fs::read_dir(&self.path).into_iter().flatten().flatten().filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let dir = std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false);
-                picker.shows(&name, dir).then_some(Entry { name, dir })
-            }).collect();
-            entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-            self.listed = Some((modified, entries));
-        }
-        &self.listed.as_ref().expect("listed").1
+    /// Open in `folder` (saving: save there). By default the picker opens where the last one in
+    /// this app was left, as the stock editors do, and the first time in the documents folder.
+    pub fn start(mut self, folder: impl Into<PathBuf>) -> Self { self.start = Some(folder.into()); self }
+    /// Put the cursor on `name` in the folder it opens in.
+    pub fn select(mut self, name: impl Into<String>) -> Self { self.select = Some(name.into()); self }
+    /// The browser's menu (the menu key), as the stock editors have it: info, rename, sort, where
+    /// am I, select drive and delete, and their shortcut keys.
+    pub fn manage(mut self) -> Self { self.manage = true; self }
+    /// [`Picker::manage`], telling `changed` of each file or folder renamed or deleted from the
+    /// menu, as it happens: follow an open document to its new name, or mark it as having no file.
+    pub fn on_change(mut self, changed: impl Fn(&mut A, &mut Ctx<A>, FileChange) + 'static) -> Self {
+        self.manage = true;
+        self.changed = Some(Rc::new(changed));
+        self
     }
-}
+    /// The menu also offers "select encoding", with the cursor on `current`: text files'
+    /// encodings, or with `braille` BRF files'. The choice is [`bread_app::Picked::encoding`],
+    /// also when the picker is cancelled.
+    pub fn encoding(mut self, current: impl Into<String>, braille: bool) -> Self {
+        self.encodings = Some((if braille { EncodingList::Braille } else { EncodingList::Text }, current.into()));
+        self
+    }
 
-/// Save as `name` in `folder`, asking before overwriting a file.
-fn save<A: 'static>(share: &Share<A>, app: &mut A, ui: &mut Ctx<A>, folder: &Path, name: &str) {
-    let name = name.trim();
-    if name.is_empty() { ui.message(NAME_EMPTY, None); return; }
-    if name.contains('/') || name == "." || name == ".." { ui.message(FAILED, None); return; }
-    let name = share.borrow().picker.named(name);
-    let path = folder.join(&name);
-    if path.is_dir() { ui.message(ALREADY_EXISTS, None); return; }
-    if !path.exists() { finish(share, app, ui, Some(path)); return; }
-    let share = share.clone();
-    ui.confirm(OVERWRITE, move |app, ui, yes| if yes { finish(&share, app, ui, Some(path)) });
-}
+    pub(crate) fn changed(&self) -> Option<Changed<A>> { self.changed.clone() }
 
-impl<A: 'static> Screen<A> for Folder<A> {
-    fn view(&mut self, _app: &A) -> View<A> {
-        let (pick, name) = { let s = self.share.borrow(); (s.picker.pick, s.picker.name.clone()) };
-        let folder = self.path.clone();
-        let mut items = Vec::new();
-        match pick {
-            Pick::File => {}
-            Pick::Folder => {
-                let (share, path) = (self.share.clone(), folder.clone());
-                items.push(Item::new("\0select", SELECT_FOLDER).open(move |app, ui| finish(&share, app, ui, Some(path.clone()))));
+    /// The request, with `last` (the folder the last picker was left in, and the name chosen)
+    /// where the picker has no start of its own.
+    pub(crate) fn request<'a>(&'a self, last: Option<&'a (PathBuf, String)>) -> Result<Request<'a, A>, String> {
+        let (name, extension) = match self.mode {
+            PickMode::Save => {
+                let extension = self.extensions.first().cloned().or_else(|| own_extension(&self.name))
+                    .ok_or_else(|| format!("saving {:?} needs an extension", self.name))?;
+                (strip_extension(&self.name, &extension).to_string(), extension)
             }
-            Pick::Save => {
-                let (share, path) = (self.share.clone(), folder.clone());
-                items.push(Item::new("\0name", FILENAME).field(name, TextFlags::default(), move |app, ui, typed: String| {
-                    share.borrow_mut().picker.name = typed.clone();
-                    save(&share, app, ui, &path, &typed);
-                }));
-            }
-        }
-        let share = self.share.clone();
-        for entry in self.entries() {
-            let (share, path, name) = (share.clone(), folder.join(&entry.name), entry.name.clone());
-            let item = Item::new(entry.name.as_str(), entry.name.as_str());
-            items.push(if entry.dir {
-                item.detail(FOLDER).open(move |_, ui| { ui.push(Folder::new(share.clone(), path.clone())); })
-            } else {
-                let folder = folder.clone();
-                item.open(move |app, ui| match pick {
-                    Pick::Save => { share.borrow_mut().picker.name = name.clone(); save(&share, app, ui, &folder, &name); }
-                    _ => finish(&share, app, ui, Some(path.clone())),
-                })
-            });
-        }
-        View::List { items, empty: EMPTY.into() }
+            _ => Default::default(),
+        };
+        let start = self.start.as_deref().or(last.map(|(folder, _)| folder.as_path()));
+        let select = self.select.as_deref().or(match (&self.start, last) { (None, Some((_, name))) if !name.is_empty() => Some(name.as_str()), _ => None });
+        let filter = if self.mode == PickMode::Open { self.extensions.iter().map(String::as_str).collect() } else { Vec::new() };
+        Ok(Request { picker: self, name, extension, filter, start, select })
     }
+}
 
-    fn actions(&self, _app: &A) -> Vec<crate::Action<A>> {
-        if self.share.borrow().picker.pick == Pick::File { return Vec::new(); }
-        let (folder, stale) = (self.path.clone(), self.stale.clone());
-        vec![crate::Action::new(NEW_FOLDER, move |_, ui| {
-            let (folder, stale) = (folder.clone(), stale.clone());
-            ui.ask_line(NEW_FOLDER, "", false, move |_, ui, name| {
-                let Some(name) = name.map(|n| n.trim().to_string()) else { return };
-                if name.is_empty() || name.contains('/') || name == "." || name == ".." { ui.message(NAME_EMPTY, None); return; }
-                let path = folder.join(&name);
-                if path.exists() { ui.message(FOLDER_EXISTS, None); return; }
-                match std::fs::create_dir(&path) {
-                    Ok(()) => { stale.set(true); ui.land(name); }
-                    Err(_) => ui.message(FAILED, None),
-                }
-            });
-        })]
+/// A [`Picker`] made ready for the runtime: what its [`Pick`] borrows.
+pub(crate) struct Request<'a, A> {
+    picker: &'a Picker<A>,
+    name: String,
+    extension: String,
+    filter: Vec<&'a str>,
+    start: Option<&'a Path>,
+    select: Option<&'a str>,
+}
+impl<A> Request<'_, A> {
+    pub(crate) fn pick(&self) -> Pick<'_> {
+        let p = self.picker;
+        let mut pick = match p.mode {
+            PickMode::Open => Pick::open(),
+            PickMode::Folder => Pick::folder(),
+            PickMode::Save => Pick::save(&self.name, &self.extension),
+        };
+        if p.mode == PickMode::Save { pick.folder = self.start; } else { (pick.start, pick.select) = (self.start, self.select); }
+        if !self.filter.is_empty() { pick.filter = Some(&self.filter); }
+        pick.manage = p.manage;
+        if let Some((list, current)) = &p.encodings {
+            pick.encodings = Some(*list);
+            pick.encoding = Some(current.as_str()).filter(|c| !c.is_empty());
+        }
+        pick
     }
+}
 
-    fn on_top(&mut self, _app: &mut A, _ui: &mut Ctx<A>) { self.stale.set(true); }
-    fn stands(&self, _app: &A) -> bool { self.path.is_dir() }
+fn own_extension(name: &str) -> Option<String> {
+    Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty())
+}
+/// `name` without `.extension` (ignoring case), as the runtime adds it back.
+fn strip_extension<'a>(name: &'a str, extension: &str) -> &'a str {
+    let cut = name.len().checked_sub(extension.len() + 1);
+    match cut {
+        Some(at) if at > 0 && name.is_char_boundary(at) && name[at..].starts_with('.') && name[at + 1..].eq_ignore_ascii_case(extension) => &name[..at],
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_strips_the_extension_the_runtime_adds_back() {
+        assert_eq!(strip_extension("backup.ZIP", "zip"), "backup");
+        assert_eq!(strip_extension("notes", "txt"), "notes");
+        assert_eq!(strip_extension(".txt", "txt"), ".txt");
+        assert_eq!(own_extension("a.tar.gz").as_deref(), Some("gz"));
+        assert_eq!(own_extension("README"), None);
+    }
 }

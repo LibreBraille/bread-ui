@@ -154,32 +154,38 @@ by the first letter alone. While a text field is being edited, letters are typin
 
 ### The file picker
 
-The firmware has no file picker widget: its own apps build one from lists, and so does this.
+`pick` opens the stock text and braille editors' own file screens, from the runtime
+(bread-app-runtime 0.4-2, through bread-app's `App::pick_file`). They are built from the reader's
+rows, dialogs and messages, so they look, sound and navigate like the stock editors'.
 
 ```rust
-ui.pick(Picker::save("notes").extensions(&["txt"]), |n: &mut Notes, _, path| {
-    if let Some(path) = path { /* write it */ }
+ui.pick(Picker::save("notes").extensions(&["txt"]), |n: &mut Notes, _, picked| {
+    if let Some(path) = picked.path { /* write it */ }
 });
 ```
 
-- **Storages:** internal memory (`/mnt/user/userdata`), then whichever of the SD card, USB and
-  cartridge are mounted (`/proc/mounts`). These are the firmware's mount points
-  (`Capabilities::getSupportedMountPath`).
-  - The storages list is the picker's bottom screen. By default it opens in internal memory, or
-    in `start`'s folder with each parent under it.
-  - Exit goes up a level; Exit on the storages cancels.
-- **What it lists:** folders first, then files filtered by extension. Names starting with `.` or
-  `~` are left out, as the firmware's `fileUtil::isIgnoredPath` does.
-  - A folder that goes away, such as a removed card, closes.
+- **Storages:** internal storage, then each USB stick or SD card, followed as they come and go.
+  Exit goes up a level, and from a medium's root to the storage list, where Exit cancels.
+- **What it lists:** folders first, then files in the user's file manager sort order. Names
+  starting with `.` or `~` are left out, as the firmware does.
 - **The three pickers:**
-  - `file`: Enter on a file picks it.
-  - `folder`: lists only folders; the first row selects the folder it's in.
-  - `save`: the first row is the name, and the first extension is added to a name without one.
-    Enter on an existing file takes its name and asks before overwriting.
-  - `folder` and `save` also offer "new folder" on the menu key.
-- **Labels** are firmware message ids (`Mess_InternalMemory`, `Mess_Folder` and so on), so the
-  picker reads in the device's language. A row's `detail` may be a message id for the same
-  reason.
+  - `file`: Enter on a file picks it. `extensions` filters the files, and hides names without an
+    extension.
+  - `folder`: lists only folders; "select folder" picks the one shown.
+  - `save`: the stock Save As form, with the name being edited, "save", "cancel", "change path"
+    and the destination. The extension is the first of `extensions`, or else the name's own, and
+    one is needed. The picker refuses names the firmware does not allow, asks before overwriting,
+    and only answers with a path on writable storage.
+- **Where it opens:** where the last picker in the app was left, with the cursor on the name chosen
+  there, as the stock editors do; the first time, the documents folder. `start` and `select` say
+  otherwise. Saving uses it as the destination.
+- **Its menu:** `manage` gives the browser the stock menu (info, rename, sort, where am I, select
+  drive, delete) and its shortcut keys; `on_change` also tells the app of each rename and delete
+  as it happens. `encoding` adds "select encoding", from the firmware's own list; the choice is
+  in the answer, also when the picker is cancelled.
+- **The answer** is bread-app's `Picked`: `path` (None when cancelled), the folder it was left in,
+  the name, the encoding, and whether the file exists, was confirmed for overwriting, or is on
+  removable or read-only storage. The app reads and writes the file, and shows "saved" itself.
 
 `examples/tasks.rs` is a task list using all of it, including export and import through the
 picker.
@@ -204,8 +210,8 @@ bread-app and bread-sys are private LibreBraille repositories fetched over SSH.
 
 - **`cargo test`** drives the screen layer against a recording fake of the reader (`Native`). It
   covers the sync rules, event routing, the menu key, dialogs, form values, live forms, nested menus, closing
-  screens that no longer stand, surfaces, timers and landing. The picker is tested over
-  temporary folders.
+  screens that no longer stand, surfaces, timers and landing, and the requests the picker makes of
+  the runtime.
 - **Simulator:** [bread-uitest](https://github.com/LibreBraille/bread-uitest)'s `rust-tasks`
   scenario runs `examples/tasks.rs` against the real 2.6.0 and 3.1.0 firmware, and
   `rust-live-form` its profile, a live form. Speech the app gives `say_after` as a live form opens

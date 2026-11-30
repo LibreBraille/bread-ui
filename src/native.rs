@@ -1,6 +1,6 @@
 //! What the screen layer asks of the reader: `bread_app::App`, or a recording fake in tests.
 use crate::item::Notice;
-use bread_app::{text, App, Braille, Frame, Presented, Result, Row, ScreenId, SurfaceFlags, System, SystemKind, TextAt, TextFlags, WaitFlags};
+use bread_app::{text, App, Braille, FileChange, Frame, Pick, Picked, Presented, Result, Row, ScreenId, SurfaceFlags, System, SystemKind, TextAt, TextFlags, WaitFlags};
 use std::time::Duration;
 
 /// The native calls the screens are built from (a subset of [`App`]'s).
@@ -44,6 +44,12 @@ pub trait Native {
         self.form(screen, title)
     }
     fn document(&mut self, screen: ScreenId, text: &str) -> Result<()>;
+    /// The stock editors' file picker; it answers once.
+    fn pick_file(&mut self, screen: ScreenId, pick: &Pick) -> Result<()>;
+    /// A picker's answer, until the next poll.
+    fn picked(&self, screen: ScreenId) -> Result<Picked>;
+    /// What a picker renamed or deleted, until the next poll.
+    fn file_change(&self, screen: ScreenId) -> Result<Option<FileChange>>;
     fn message(&mut self, screen: ScreenId, text: &str, timeout: Option<Duration>) -> Result<()>;
     fn wait(&mut self, screen: ScreenId, message: &str, flags: WaitFlags) -> Result<()>;
     fn set_wait(&mut self, screen: ScreenId, message: &str) -> Result<()>;
@@ -159,6 +165,9 @@ impl Native for App {
     fn form(&mut self, screen: ScreenId, title: &str) -> Result<()> { App::form(self, screen, title, text::OK, text::CANCEL) }
     fn form_with(&mut self, screen: ScreenId, title: &str, confirm: &str, cancel: &str) -> Result<()> { App::form(self, screen, title, confirm, cancel) }
     fn document(&mut self, screen: ScreenId, text: &str) -> Result<()> { App::document(self, screen, text) }
+    fn pick_file(&mut self, screen: ScreenId, pick: &Pick) -> Result<()> { App::pick_file(self, screen, pick) }
+    fn picked(&self, screen: ScreenId) -> Result<Picked> { App::picked(self, screen) }
+    fn file_change(&self, screen: ScreenId) -> Result<Option<FileChange>> { App::file_change(self, screen) }
     fn message(&mut self, screen: ScreenId, text: &str, timeout: Option<Duration>) -> Result<()> { App::message(self, screen, text, timeout, 0) }
     fn wait(&mut self, screen: ScreenId, message: &str, flags: WaitFlags) -> Result<()> { App::wait(self, screen, message, flags) }
     fn set_wait(&mut self, screen: ScreenId, message: &str) -> Result<()> { App::set_wait(self, screen, message) }

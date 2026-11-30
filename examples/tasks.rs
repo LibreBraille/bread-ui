@@ -122,16 +122,16 @@ fn main() -> bread_app::Result<()> {
         }, move |t: &mut Tasks, ui, ()| { t.syncing = None; ui.end_wait(wait); ui.say("synced"); log("synced"); });
     })
     .action("about", |_, ui| ui.document("Tasks is a sample app for bread-ui. Each task is a check box; the menu key renames or deletes the task in hand."))
-    .action("export", |_, ui| ui.pick(Picker::save("tasks").extensions(&["txt"]), |t: &mut Tasks, ui, path| {
-        let Some(path) = path else { return };
+    .action("export", |_, ui| ui.pick(Picker::save("tasks").extensions(&["txt"]), |t: &mut Tasks, ui, picked| {
+        let Some(path) = picked.path else { return };
         let text: String = t.tasks.iter().map(|x| format!("[{}] {}\n", if x.done { 'x' } else { ' ' }, x.name)).collect();
         match std::fs::write(&path, text) {
             Ok(()) => { log(format!("exported {}", path.display())); ui.say("exported"); }
             Err(e) => { log(format!("export failed: {e}")); ui.message("Mess_Failed", None); }
         }
     }))
-    .action("import", |_, ui| ui.pick(Picker::file().extensions(&["txt"]), |t: &mut Tasks, ui, path| {
-        let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+    .action("import", |_, ui| ui.pick(Picker::file().extensions(&["txt"]).manage(), |t: &mut Tasks, ui, picked| {
+        let Some(text) = picked.path.and_then(|p| std::fs::read_to_string(p).ok()) else { return };
         let mut count = 0;
         for line in text.lines() {
             let (done, name) = match line.get(..4) { Some("[x] ") => (true, &line[4..]), Some("[ ] ") => (false, &line[4..]), _ => (false, line) };

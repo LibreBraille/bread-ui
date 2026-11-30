@@ -6,7 +6,7 @@
 //! brought in line with it, with as few changes as keep the reader's place (see [`Ui`]).
 //! Callbacks act through [`Ctx`]: push and close screens, put the row in hand, speak, and open the
 //! firmware's dialogs — questions, choices, lines of text, forms, menus, documents, messages and
-//! wait screens — and pick files ([`Picker`]). A [`LiveForm`] is a form whose fields the app keeps
+//! wait screens — and pick files with the stock editors' file picker ([`Picker`]). A [`LiveForm`] is a form whose fields the app keeps
 //! while it is open. The menu key offers the row in hand's actions,
 //! then the screen's; an action can also be on a [`Key`].
 //!
@@ -35,7 +35,7 @@ mod ui;
 pub use item::{Action, Feedback, Field, Fold, FormChange, FormValues, Notice, Item, Kind, MenuItem, Run, Surface, View, With};
 pub use key::Key;
 pub use native::{Native, Positions};
-pub use picker::{ignored, Pick, Picker, Root, INTERNAL};
+pub use picker::Picker;
 pub use run::run;
 pub use ui::{Ctx, Drawn, FormKey, ListScreen, LiveForm, Once, Reader, Screen, ScreenKey, Sender, SystemKey, Timer, Ui, Wait};
 

@@ -3,7 +3,7 @@ use crate::item::{Action, Feedback, Field, Fold, FormChange, FormValues, Item, K
 use crate::key::Key;
 use crate::native::{Native, Positions};
 use crate::picker::Picker;
-use bread_app::{Command, Event, Frame, Input, Result, Row, ScreenId, SystemKind, WaitFlags, ROOT};
+use bread_app::{Command, Error, Event, Frame, Input, Picked, Result, Row, ScreenId, SystemKind, WaitFlags, ROOT};
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -294,6 +294,7 @@ enum Op<A> {
     Confirm(ScreenId, String, Once<A, bool>),
     Choose(ScreenId, Vec<String>, usize, Once<A, Option<usize>>),
     Line(ScreenId, String, String, bool, Once<A, Option<String>>),
+    Pick(ScreenId, Picker<A>, Once<A, Picked>),
     Form(ScreenId, String, Vec<Field>, Once<A, Option<FormValues>>),
     LiveForm(FormKey, ScreenId, LiveForm<A>),
     CloseForm(FormKey),
@@ -454,10 +455,12 @@ impl<A> Ctx<A> {
     pub fn set_wait(&mut self, wait: Wait, message: impl Into<String>) { self.ops.push(Op::SetWait(wait.0, message.into())); }
     pub fn progress(&mut self, wait: Wait, done: u32, total: u32) { self.ops.push(Op::Progress(wait.0, done, total)); }
     pub fn end_wait(&mut self, wait: Wait) { self.ops.push(Op::EndWait(wait.0)); }
-    /// Pick a file or folder ([`Picker`]): `picked` gets its path, or None for Exit from the
-    /// storages. The picker's screens go over this one and close when it is done.
-    pub fn pick(&mut self, picker: Picker, picked: impl FnOnce(&mut A, &mut Ctx<A>, Option<PathBuf>) + 'static) where A: 'static {
-        crate::picker::open(self, picker, Box::new(picked));
+    /// Pick a file or folder with the stock editors' file picker ([`Picker`]): `picked` gets the
+    /// answer, whose `path` is None when it was cancelled. Its screens go over this one and close
+    /// when it answers.
+    pub fn pick(&mut self, picker: Picker<A>, picked: impl FnOnce(&mut A, &mut Ctx<A>, Picked) + 'static) {
+        let id = self.screen_id();
+        self.ops.push(Op::Pick(id, picker, Box::new(picked)));
     }
     /// Run `run` once, after `delay`.
     pub fn after(&mut self, delay: Duration, run: impl FnOnce(&mut A, &mut Ctx<A>) + 'static) { self.ops.push(Op::After(delay, Box::new(run))); }
@@ -532,6 +535,7 @@ enum Dialog<A> {
     Confirm(Once<A, bool>),
     Choose(Once<A, Option<usize>>),
     Line(bool, Once<A, Option<String>>),
+    Pick(Once<A, Picked>, Option<crate::picker::Changed<A>>),
     Form(Vec<(Field, u32)>, Once<A, Option<FormValues>>),
     Live(Box<Live<A>>),
     Menu { levels: Vec<(Vec<MenuItem<A>>, usize)>, cancelled: Option<Once<A, ()>> },
@@ -569,6 +573,8 @@ pub struct Ui<A> {
     system_done: HashMap<u32, Once<A, Option<bool>>>,
     /// Message ids in details, as the firmware shows them.
     texts: HashMap<String, String>,
+    /// Where the last file picker was left, and the name chosen, for the next to start at.
+    last_pick: Option<(PathBuf, String)>,
 }
 
 impl<A: 'static> Default for Ui<A> { fn default() -> Self { Ui::new() } }
@@ -577,10 +583,12 @@ impl<A: 'static> Ui<A> {
     pub fn new() -> Self {
         Ui { stack: Vec::new(), dialogs: HashMap::new(), dialog_depth: HashMap::new(), abandoned: Vec::new(), next_screen: 1000, next_key: 0, timers: Vec::new(), top_told: None, quit: false, texts: HashMap::new(),
              sender: Sender::new(), tasks: HashMap::new(), foreground: false, after_sync: Vec::new(), form_opened: false,
-             system_ids: HashMap::new(), system_done: HashMap::new() }
+             system_ids: HashMap::new(), system_done: HashMap::new(), last_pick: None }
     }
     /// Whether a callback asked to stop.
     pub fn quitting(&self) -> bool { self.quit }
+    #[cfg(test)]
+    pub(crate) fn last_pick_for_tests(&mut self, last: (PathBuf, String)) { self.last_pick = Some(last); }
     /// Timers asked for since the last call, to schedule (see [`Ui::timer`]).
     pub fn take_timers(&mut self) -> Vec<(Duration, Timer<A>)> { std::mem::take(&mut self.timers) }
 
@@ -657,6 +665,14 @@ impl<A: 'static> Ui<A> {
             Event::Key { screen, id, code } => self.key(native, app, &mut ctx, screen, id, Key::from_code(code))?,
             Event::Answered { screen, id, value } => self.answered(native, app, &mut ctx, screen, id, value)?,
             Event::Closed { screen, .. } => self.closed_dialog(native, app, &mut ctx, screen)?,
+            Event::FileChanged { screen } => {
+                if let Some(Dialog::Pick(_, Some(changed))) = self.dialogs.get(&screen.0) {
+                    let changed = changed.clone();
+                    if let Some(change) = native.file_change(screen)? { changed(app, &mut ctx, change); }
+                }
+            }
+            // Documents: bread-ui opens none of its own yet.
+            Event::Changed { .. } | Event::Cursor { .. } => {}
         }
         self.settle(native, app, ctx)
     }
@@ -819,6 +835,11 @@ impl<A: 'static> Ui<A> {
                 let text = if value == 1 { Some(native.value_text(screen)?) } else { None };
                 done(app, ctx, text);
             }
+            Dialog::Pick(done, _) => {
+                let picked = native.picked(screen)?;
+                if let Some(folder) = &picked.folder { self.last_pick = Some((folder.clone(), picked.name.clone())); }
+                done(app, ctx, picked);
+            }
             Dialog::Form(fields, done) => {
                 let values = if value == 1 { Some(read_form(native, screen, &fields)?) } else { None };
                 done(app, ctx, values);
@@ -867,6 +888,7 @@ impl<A: 'static> Ui<A> {
             Dialog::Confirm(done) => done(app, ctx, false),
             Dialog::Choose(done) => done(app, ctx, None),
             Dialog::Line(_, done) => done(app, ctx, None),
+            Dialog::Pick(done, _) => done(app, ctx, Picked::default()),
             Dialog::Form(_, done) => done(app, ctx, None),
             Dialog::Live(mut live) => { if let Some(done) = live.form.cancelled.take() { done(app, ctx, ()); } }
             Dialog::Menu { cancelled: Some(cancelled), .. } | Dialog::Wait(Some(cancelled)) => cancelled(app, ctx, ()),
@@ -884,6 +906,8 @@ impl<A: 'static> Ui<A> {
                 let text = if multi_line { Some(native.editor_text(screen)?) } else { None };
                 done(app, ctx, text);
             }
+            // The picker answers rather than closing; a close is a cancel.
+            Dialog::Pick(done, _) => done(app, ctx, Picked::default()),
             Dialog::Form(_, done) => done(app, ctx, None),
             Dialog::Live(mut live) => { if let Some(done) = live.form.cancelled.take() { done(app, ctx, ()); } }
             Dialog::Menu { mut levels, cancelled } => {
@@ -1077,6 +1101,12 @@ impl<A: 'static> Ui<A> {
             Op::Line(id, prompt, initial, multi_line, done) => {
                 if multi_line { native.editor(id, &prompt, &initial)?; } else { native.value(id, &prompt, &initial)?; }
                 self.open_dialog(id.0, Dialog::Line(multi_line, done));
+            }
+            Op::Pick(id, picker, done) => {
+                let last = self.last_pick.clone();
+                let request = picker.request(last.as_ref()).map_err(Error)?;
+                native.pick_file(id, &request.pick())?;
+                self.open_dialog(id.0, Dialog::Pick(done, picker.changed()));
             }
             Op::Form(id, title, fields, done) => {
                 native.form(id, &title)?;
