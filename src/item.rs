@@ -232,7 +232,7 @@ pub enum Field {
     Check { key: String, label: String, checked: bool },
     /// A line to read, which holds nothing.
     Text { key: String, value: String },
-    /// A row Enter presses, without closing the form (bread-app-runtime 0.4-6): a live form hears
+    /// A row Enter presses, without closing the form (bread-app-runtime 0.4-5): a live form hears
     /// [`FormChange::Pressed`], and can open something over the form (an editor for a long field)
     /// and come back to it as the person left it. A [`crate::Ctx::form`] has no one to tell.
     Button { key: String, label: String },
