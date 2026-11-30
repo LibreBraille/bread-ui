@@ -1,6 +1,7 @@
 //! The screen layer against a fake reader that records what it is asked.
 use crate::*;
-use bread_app::{Event, Frame, Input, Presented, Result, Row, ScreenId, SurfaceFlags, SystemKind, TextFlags, WaitFlags, ROOT};
+use bread_app::{Event, FileChange, Frame, Input, Pick, Picked, Presented, Result, Row, ScreenId, SurfaceFlags, SystemKind, TextFlags, WaitFlags, ROOT};
+use std::path::PathBuf;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -18,6 +19,9 @@ struct Fake {
     pressed: u64,
     revision: u32,
     extent: usize,
+    /// The file picker's answer and what it renamed or deleted.
+    picked: Picked,
+    change: Option<FileChange>,
 }
 impl Fake {
     fn take(&mut self) -> Vec<String> { std::mem::take(&mut self.calls) }
@@ -66,6 +70,21 @@ impl Native for Fake {
     fn editor_text(&self, _s: ScreenId) -> Result<String> { Ok(self.value_text.clone()) }
     fn form(&mut self, s: ScreenId, t: &str) -> Result<()> { self.log(format!("form {} {t}", s.0)) }
     fn document(&mut self, s: ScreenId, t: &str) -> Result<()> { self.log(format!("document {} {t}", s.0)) }
+    fn pick_file(&mut self, s: ScreenId, p: &Pick) -> Result<()> {
+        let mut call = format!("pickfile {} {:?}", s.0, p.mode);
+        let mut field = |name: &str, value: Option<String>| if let Some(v) = value { call += &format!(" {name}={v}"); };
+        field("start", p.start.map(|p| p.display().to_string()));
+        field("select", p.select.map(str::to_string));
+        field("folder", p.folder.map(|p| p.display().to_string()));
+        field("name", p.name.map(str::to_string));
+        field("ext", p.extension.map(str::to_string));
+        field("filter", p.filter.map(|f| f.join(",")));
+        field("manage", p.manage.then(|| "yes".into()));
+        field("encodings", p.encodings.map(|e| format!("{e:?}:{}", p.encoding.unwrap_or(""))));
+        self.log(call)
+    }
+    fn picked(&self, _s: ScreenId) -> Result<Picked> { Ok(self.picked.clone()) }
+    fn file_change(&self, _s: ScreenId) -> Result<Option<FileChange>> { Ok(self.change.clone()) }
     fn message(&mut self, s: ScreenId, t: &str, _d: Option<Duration>) -> Result<()> { self.log(format!("message {} {t}", s.0)) }
     fn wait(&mut self, s: ScreenId, m: &str, _f: WaitFlags) -> Result<()> { self.log(format!("wait {} {m}", s.0)) }
     fn set_wait(&mut self, s: ScreenId, m: &str) -> Result<()> { self.log(format!("setwait {} {m}", s.0)) }
@@ -425,139 +444,102 @@ fn timers_run_their_callbacks_and_land_puts_the_row_in_hand() {
     assert_eq!(s.log, ["open b"]);
 }
 
-/// A folder of files for the picker, removed when dropped.
-struct Tree(std::path::PathBuf);
-impl Tree {
-    fn new(name: &str, files: &[&str]) -> Tree {
-        let root = std::env::temp_dir().join(format!("bread-ui-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for file in files {
-            let path = root.join(file);
-            if file.ends_with('/') { std::fs::create_dir_all(&path).unwrap(); }
-            else { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(&path, "").unwrap(); }
-        }
-        Tree(root)
-    }
-    fn picker(&self, picker: Picker) -> Picker { picker.roots(vec![Root::new(&self.0, "Mess_InternalMemory")]) }
-}
-impl Drop for Tree { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-
 /// A bottom screen whose one row opens `picker`; what it picks goes to the log.
-fn picking(picker: Picker) -> ListScreen<State> {
+fn picking(picker: Picker<State>) -> ListScreen<State> {
     ListScreen::new("", move |_: &State| {
         let picker = picker.clone();
-        vec![Item::new("p", "pick").open(move |_, ui| ui.pick(picker.clone(), |s: &mut State, _, path| {
-            s.log.push(path.map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_else(|| "none".into()));
+        vec![Item::new("p", "pick").open(move |_, ui| ui.pick(picker.clone(), |s: &mut State, _, picked| {
+            s.log.push(picked.path.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
         }))]
     })
 }
-/// Open the picker: the screen ids of its storages and its first folder.
-fn open_picker(ui: &mut Ui<State>, s: &mut State, f: &mut Fake) -> (Vec<String>, u32, u32) {
+/// Open the picker: the calls, and its screen id.
+fn open_picker(ui: &mut Ui<State>, s: &mut State, f: &mut Fake) -> (Vec<String>, u32) {
     f.take();
     ui.event(f, s, Event::Activated { screen: ROOT, id: 1 }).unwrap();
     let calls = f.take();
-    let pushes: Vec<u32> = calls.iter().filter_map(|c| c.strip_prefix("push ")).map(|n| n.parse().unwrap()).collect();
-    (calls, pushes[0], *pushes.last().unwrap())
+    let id = id_of(&calls, "pickfile ");
+    (calls, id)
+}
+fn answer(f: &mut Fake, path: Option<&str>, folder: &str, name: &str) {
+    f.picked = Picked { path: path.map(PathBuf::from), folder: Some(PathBuf::from(folder)), name: name.into(), ..Picked::default() };
 }
 
 #[test]
-fn the_picker_opens_in_internal_memory_with_folders_first_and_picks_a_file() {
-    let tree = Tree::new("file", &["b.txt", "A.TXT", "c.pdf", ".hidden.txt", "~lock.txt", "notes/", ".git/"]);
+fn the_picker_is_the_runtimes_and_answers_with_its_path() {
     let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::file().extensions(&["txt"]))));
-    let (calls, storages, folder) = open_picker(&mut ui, &mut s, &mut f);
-    assert_eq!(calls, [format!("push {storages}"), format!("push {folder}"), format!("rows {folder} notes, folder|A.TXT|b.txt")],
-        "ignored names and other extensions are left out; the storages are under the folder");
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 3 }).unwrap();
-    assert_eq!(f.take(), [format!("pop {storages}")], "the whole picker closes, and the list under it is as it was");
-    assert_eq!(s.log, ["b.txt"]);
+    let mut ui = started(&mut s, &mut f, picking(Picker::file().extensions(&[".txt", "md"])));
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Open filter=txt,md")], "the documents folder, by the firmware's default");
+    answer(&mut f, Some("/mnt/user/userdata/documents/a.txt"), "/mnt/user/userdata/documents", "a.txt");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(id), id: 0, value: 1 }).unwrap();
+    assert_eq!(s.log, ["/mnt/user/userdata/documents/a.txt"]);
+    assert!(f.take().iter().all(|c| !c.starts_with("pop")), "the picker pops itself");
 }
 
 #[test]
-fn exit_goes_up_to_the_storages_and_exit_there_cancels() {
-    let tree = Tree::new("exit", &["sub/inner.txt"]);
+fn a_cancelled_picker_answers_none() {
     let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::file())));
-    let (_, storages, folder) = open_picker(&mut ui, &mut s, &mut f);
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 1 }).unwrap();     // into sub
-    let sub = id_of(&f.take(), "push ");
-    ui.event(&mut f, &mut s, Event::Back { screen: ScreenId(sub) }).unwrap();
-    ui.event(&mut f, &mut s, Event::Back { screen: ScreenId(folder) }).unwrap();
-    let calls = f.take();
-    assert_eq!(calls[..2], [format!("pop {sub}"), format!("pop {folder}")]);
-    assert_eq!(calls[2], format!("rows {storages} Mess_InternalMemory"), "the storages read, by message id");
-    assert!(s.log.is_empty());
-    ui.event(&mut f, &mut s, Event::Back { screen: ScreenId(storages) }).unwrap();
+    let mut ui = started(&mut s, &mut f, picking(Picker::folder()));
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Folder")]);
+    answer(&mut f, None, "/mnt/usb", "");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(id), id: 0, value: 0 }).unwrap();
     assert_eq!(s.log, ["none"]);
 }
 
 #[test]
-fn saving_names_the_file_adds_the_extension_and_asks_before_overwriting() {
-    let tree = Tree::new("save", &["old.txt"]);
+fn saving_takes_its_extension_from_the_list_or_the_name_and_needs_one() {
     let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::save("new").extensions(&["txt"]))));
-    let (calls, _, folder) = open_picker(&mut ui, &mut s, &mut f);
-    assert!(calls.contains(&format!("text {folder} Mess_Filename=new")), "{calls:?}");
-    // Enter on old.txt takes its name: it exists, so the picker asks.
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 2 }).unwrap();
-    let calls = f.take();
-    let ask = id_of(&calls, "ask ");
-    assert!(calls.contains(&format!("settext {folder} old.txt")), "the name row shows it: {calls:?}");
-    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(ask), id: 0, value: 0 }).unwrap();
-    assert!(s.log.is_empty(), "no: still picking");
-    // A new name, without its extension.
-    f.texts.insert(1, "fresh".into());
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 1 }).unwrap();
-    assert_eq!(s.log, ["fresh.txt"]);
+    let mut ui = started(&mut s, &mut f, picking(Picker::save("backup.ZIP")));
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Save name=backup ext=ZIP")], "the runtime adds the extension back");
+
+    let mut ui = started(&mut s, &mut f, picking(Picker::save("tasks").extensions(&["txt", "md"])));
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Save name=tasks ext=txt")], "no filter: Save As lists no files");
+
+    let mut ui = started(&mut s, &mut f, picking(Picker::save("README")));
+    f.take();
+    assert!(ui.event(&mut f, &mut s, Event::Activated { screen: ROOT, id: 1 }).is_err());
 }
 
 #[test]
-fn a_folder_picker_shows_only_folders_and_selects_the_one_it_is_in() {
-    let tree = Tree::new("folder", &["a.txt", "music/", "books/"]);
+fn the_next_picker_starts_where_the_last_was_left_unless_told_where() {
     let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::folder())));
-    let (calls, _, folder) = open_picker(&mut ui, &mut s, &mut f);
-    assert_eq!(calls.last().unwrap(), &format!("rows {folder} Mess_SelectFolder|books, folder|music, folder"));
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 3 }).unwrap();     // into music
-    let music = id_of(&f.take(), "push ");
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(music), id: 1 }).unwrap();
-    assert_eq!(s.log, ["music"]);
+    let mut ui = started(&mut s, &mut f, picking(Picker::file()));
+    let (_, id) = open_picker(&mut ui, &mut s, &mut f);
+    answer(&mut f, None, "/mnt/usb/books", "b.txt");
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(id), id: 0, value: 0 }).unwrap();
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Open start=/mnt/usb/books select=b.txt")], "also after a cancel");
+
+    let mut ui2 = started(&mut s, &mut f, picking(Picker::save("notes.txt")));
+    ui2.last_pick_for_tests(("/mnt/usb/books".into(), "b.txt".into()));
+    let (calls, id) = open_picker(&mut ui2, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Save folder=/mnt/usb/books name=notes ext=txt")], "saving follows it as the destination");
+
+    let mut ui3 = started(&mut s, &mut f, picking(Picker::file().start("/mnt/sd").select("x.txt")));
+    ui3.last_pick_for_tests(("/mnt/usb/books".into(), "b.txt".into()));
+    let (calls, id) = open_picker(&mut ui3, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Open start=/mnt/sd select=x.txt")]);
 }
 
 #[test]
-fn the_picker_starts_deep_with_each_parent_in_hand_on_the_way_down() {
-    let tree = Tree::new("start", &["a/", "b/c/d.txt", "b/x.txt"]);
+fn renames_and_deletes_from_the_pickers_menu_reach_the_app_as_they_happen() {
+    let picker = Picker::file().encoding("UTF-8", false).on_change(|s: &mut State, _, change| s.log.push(format!("{change:?}")));
     let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::file().start(tree.0.join("b/c")))));
-    let (calls, _, c) = open_picker(&mut ui, &mut s, &mut f);
-    assert_eq!(calls.iter().filter(|c| c.starts_with("push ")).count(), 4, "storages, root, b, c: {calls:?}");
-    assert_eq!(calls.last().unwrap(), &format!("rows {c} d.txt"));
-    ui.event(&mut f, &mut s, Event::Back { screen: ScreenId(c) }).unwrap();
-    let calls = f.take();
-    let b_rows = calls.iter().find(|c| c.starts_with("rows ")).unwrap();
-    assert!(b_rows.ends_with("c, folder|x.txt"), "{calls:?}");
-    assert!(calls.last().unwrap().starts_with("cursor ") && calls.last().unwrap().ends_with(" 0"), "on c: {calls:?}");
-}
-
-#[test]
-fn a_folder_that_goes_away_closes_like_removed_media() {
-    let tree = Tree::new("gone", &["card/song.mp3"]);
-    let (mut s, mut f) = (State::default(), Fake::default());
-    let mut ui = started(&mut s, &mut f, picking(tree.picker(Picker::file())));
-    let (_, _, folder) = open_picker(&mut ui, &mut s, &mut f);
-    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(folder), id: 1 }).unwrap();
-    let card = id_of(&f.take(), "push ");
-    std::fs::remove_dir_all(tree.0.join("card")).unwrap();
-    ui.refresh(&mut f, &mut s).unwrap();
-    let calls = f.take();
-    assert_eq!(calls[0], format!("pop {card}"));
-    assert!(calls[1..].iter().any(|c| c == &format!("rows {folder} Mess_Empty") || c == &format!("remove {folder} 0")), "{calls:?}");
-}
-
-#[test]
-fn ignored_names_follow_the_firmware() {
-    assert!(ignored(".config") && ignored("~$draft.docx"));
-    assert!(!ignored("notes.txt") && !ignored("a.b~"));
+    let mut ui = started(&mut s, &mut f, picking(picker));
+    let (calls, id) = open_picker(&mut ui, &mut s, &mut f);
+    assert_eq!(calls, [format!("pickfile {id} Open manage=yes encodings=Text:UTF-8")]);
+    f.change = Some(FileChange::Renamed { from: "/d/a.txt".into(), to: "/d/b.txt".into() });
+    ui.event(&mut f, &mut s, Event::FileChanged { screen: ScreenId(id) }).unwrap();
+    f.change = Some(FileChange::Deleted { path: "/d/c.txt".into() });
+    ui.event(&mut f, &mut s, Event::FileChanged { screen: ScreenId(id) }).unwrap();
+    assert_eq!(s.log, [r#"Renamed { from: "/d/a.txt", to: "/d/b.txt" }"#, r#"Deleted { path: "/d/c.txt" }"#]);
+    f.picked = Picked { encoding: Some("UTF-16".into()), ..Picked::default() };
+    ui.event(&mut f, &mut s, Event::Answered { screen: ScreenId(id), id: 0, value: 0 }).unwrap();
+    assert_eq!(s.log.last().unwrap(), "none");
 }
 
 #[test]
