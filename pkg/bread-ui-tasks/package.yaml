@@ -2,7 +2,7 @@
 # bread-app's repository) builds the program; the menu and boot steps register and start it.
 package:
   name: bread-ui-tasks
-  version: "0.1.0-10"
+  version: "0.1.0-11"
   arch: armv7-3.2
   abi: firmware
   description: bread-ui's tasks example (Rust), with its file picker.
@@ -10,7 +10,7 @@ package:
   license: MIT
   reboot-required: true
   depends:
-    - bread-app-runtime >= 0.4-4
+    - bread-app-runtime >= 0.4-5
     - bread-menuext >= 0.3-2
   targets: [braille-reader-2.6.0, nls-ereader-3.0.1, nls-ereader-3.1.0]
 

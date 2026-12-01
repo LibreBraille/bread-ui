@@ -1041,6 +1041,37 @@ fn a_live_form_offers_a_fields_actions_on_the_menu_key_and_changes_under_them() 
 }
 
 #[test]
+fn a_live_forms_button_is_an_action_row_that_opens_something_over_it_and_keeps_it_open() {
+    let (mut s, mut f) = (Settings { open: true, name: "ann".into(), ..Default::default() }, Fake::default());
+    let mut ui = Ui::new();
+    ui.start(&mut f, &mut s, Blank).unwrap();
+    ui.timer(&mut f, &mut s, Box::new(|_: &mut Settings, ui: &mut Ctx<Settings>| {
+        ui.live_form(LiveForm::new("task", |s: &Settings| vec![
+            Field::line("name", "name", &s.name),
+            Field::button("notes", &format!("notes: {}", s.refusal.as_deref().unwrap_or("none"))),
+            Field::check("dark", "dark", s.dark),
+        ]).on_change(|s: &mut Settings, ui, change| {
+            s.log.push(format!("{change:?}"));
+            if change == (FormChange::Pressed { key: "notes".into() }) {
+                ui.ask_line("notes", "", true, |s: &mut Settings, _, text| s.refusal = text);
+            }
+        }).stands(|s: &Settings| s.open));
+    })).unwrap();
+    let calls = f.take();
+    let form = id_of(&calls, "form ");
+    assert_eq!(calls[calls.len() - 3..], [format!("text {form} name=ann"), format!("insert {form} 1 notes: none"), format!("toggle {form} dark false")],
+        "an action row among the widgets, before the confirm and cancel rows");
+    ui.event(&mut f, &mut s, Event::Activated { screen: ScreenId(form), id: 2 }).unwrap();
+    assert_eq!(s.log, [r#"Pressed { key: "notes" }"#]);
+    let calls = f.take();
+    let editor = id_of(&calls, "editor ");
+    assert!(calls.iter().all(|c| !c.starts_with("pop")), "the form stays: {calls:?}");
+    f.value_text = "milk".into();
+    ui.event(&mut f, &mut s, Event::Closed { screen: ScreenId(editor), timed_out: false }).unwrap();
+    assert_eq!(f.take(), [format!("label {form} 1 notes: milk")], "relabelled in place, back on the form as it was");
+}
+
+#[test]
 fn a_live_form_closed_by_the_app_is_told_nothing() {
     let (mut s, mut f, mut ui, form) = open_settings(Settings::default(), None);
     f.take();

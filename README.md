@@ -47,7 +47,10 @@ An app is a stack of **screens** over its own state `A`:
     flipped, the field in hand moved), and the fields are read again after it and the form changed
     in place: values set (a line being typed in keeps what was typed), a value the app does not
     take put back, and fields removed, added and moved, the cursor staying on its field. The
-    confirm and cancel rows close it; a field's actions are on the menu key;
+    confirm and cancel rows close it; a field's actions are on the menu key. A `Field::button`
+    is an action row: Enter on it is `FormChange::Pressed` and the form stays open, so the app
+    can open something over it, such as the full-screen editor for a long field, and come back
+    to the form as the person left it (bread-app-runtime 0.4-5);
   - timers with `after`, and `home` and `quit`.
 - **Other threads** reach the screens: `spawn` runs work on a thread and its callback on the app's
   thread; a `Sender` sends anything else back (progress, say). Either wakes the loop at once. A
