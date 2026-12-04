@@ -89,7 +89,7 @@ Some things the Orbit and BrailleSense SDKs do have no place here:
 - **The firmware's own words for a folded row:** there are none, so a folding row says its state
   in its detail where the rows under it do not.
 
-The NLS eReader's firmware plays no tones (`sound`, or a toast's) and, without Cellshock's
+The NLS eReader's firmware plays no tones (`sound`, or a toast's) and, without Openbread's
 nls-speech, says nothing.
 
 ### System dialogs
